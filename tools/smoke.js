@@ -235,6 +235,9 @@ server.listen(0, '127.0.0.1', () => {
     const projBody = received.chatBodies.find((b) => (b.messages || []).some((m) => m.role === 'system' && /BANANA/.test(m.content || '')));
     console.log('MOCK_CHECK project instructions injected: ' + (projBody ? 'OK' : 'FAIL'));
     ok = ok && !!projBody;
+    const skillBody = received.chatBodies.find((b) => (b.messages || []).some((m) => m.role === 'system' && /Active skill: Code Helper/.test(m.content || '')));
+    console.log('MOCK_CHECK skill instructions injected in system context: ' + (skillBody ? 'OK' : 'FAIL'));
+    ok = ok && !!skillBody;
     const edited = fs.readFileSync(path.join(projectDir, 'hello.txt'), 'utf8');
     console.log('MOCK_CHECK edit_file applied in temp project: ' + (edited.includes('hello-agent-edited') ? 'OK' : 'FAIL ' + edited));
     ok = ok && edited.includes('hello-agent-edited');
