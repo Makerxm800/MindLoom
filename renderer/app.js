@@ -59,6 +59,7 @@ let builtinProbe = null; // {ok} | {ok:false, reason}
 let builtinCacheChecked = false;
 let settingsSection = 'assistant';
 let settingsQuery = '';
+let settingsOpen = false;
 let connectorsQuery = '';
 let connectorsCategory = 'all';
 function saveBuiltinStore() { builtinStore = validateBuiltinStore(builtinStore); saveStored(LS_BUILTIN, builtinStore, 'built-in models'); }
@@ -202,16 +203,35 @@ function applyAppearance() {
 systemDark.addEventListener('change', applyAppearance);
 
 // ---------- views ----------
+// Settings is a popup over the app (tiny circle gear button), not a page/tab.
+function openSettings() {
+  settingsOpen = true;
+  const popup = $('#settings-popup');
+  popup.hidden = false;
+  renderSettings();
+  $('#nav-settings').classList.add('active');
+  $('#nav-settings').setAttribute('aria-pressed', 'true');
+  const search = document.querySelector('.settings-search input');
+  if (search) setTimeout(() => search.focus(), 60);
+}
+function closeSettings() {
+  if (!settingsOpen) return;
+  settingsOpen = false;
+  $('#settings-popup').hidden = true;
+  $('#nav-settings').classList.remove('active');
+  $('#nav-settings').setAttribute('aria-pressed', 'false');
+  $('#nav-settings').focus();
+}
 function showView(name) {
-  for (const v of ['chat', 'models', 'settings']) {
+  if (name === 'settings') { openSettings(); return; }
+  closeSettings();
+  for (const v of ['chat', 'models']) {
     const el = $('#view-' + v);
     el.hidden = v !== name;
     if (v === name) { el.classList.remove('view-enter'); void el.offsetWidth; el.classList.add('view-enter'); }
   }
   $('#nav-models').classList.toggle('active', name === 'models');
-  $('#nav-settings').classList.toggle('active', name === 'settings');
   if (name === 'models') renderModels();
-  if (name === 'settings') renderSettings();
   if (name === 'chat') {
     $('#composer-input').focus();
     if (browserPanelOpen) { api.browserShow({}).catch(() => {}); setTimeout(syncBrowserBounds, 60); }
@@ -2320,8 +2340,13 @@ function wireUi() {
   $('#chat-search').oninput = renderChatList;
   $('#nav-models').innerHTML = icon('cube', 19) + '<span>Models</span>';
   $('#nav-models').onclick = () => showView('models');
-  $('#nav-settings').innerHTML = icon('gear', 19) + '<span>Settings</span>';
-  $('#nav-settings').onclick = () => showView('settings');
+  $('#nav-settings').innerHTML = icon('gear', 18);
+  $('#nav-settings').onclick = () => (settingsOpen ? closeSettings() : openSettings());
+  $('#settings-close').innerHTML = icon('close', 17);
+  $('#settings-close').onclick = closeSettings;
+  $('#settings-popup').addEventListener('mousedown', (e) => {
+    if (e.target === e.currentTarget) closeSettings();
+  });
   document.querySelectorAll('[data-back]').forEach((b) => {
     b.innerHTML = icon('back', 17) + '<span>Back to chat</span>';
     b.onclick = () => showView('chat');
@@ -2441,7 +2466,11 @@ function wireUi() {
   });
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); newChat(); }
-    if (e.key === 'Escape') { closeModal(); hideContextMenu(); }
+    if (e.key === 'Escape') {
+      if ($('#modal-root').firstChild) closeModal();
+      else closeSettings();
+      hideContextMenu();
+    }
   });
   $('#custom-model-btn').onclick = () => {
     const name = $('#custom-model-input').value.trim();

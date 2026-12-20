@@ -26,8 +26,10 @@
     <nav id="chat-list" aria-label="Chats"></nav>
     <div class="sidebar-foot">
       <button id="nav-models" class="nav-btn" type="button"></button>
-      <button id="nav-settings" class="nav-btn" type="button"></button>
-      <div id="status-pill" class="status-pill" title="Ollama status"></div>
+      <div class="sidebar-foot-row">
+        <div id="status-pill" class="status-pill" title="Ollama status"></div>
+        <button id="nav-settings" class="settings-circle-btn" type="button" title="Settings" aria-label="Settings" aria-pressed="false"></button>
+      </div>
     </div>
   </aside>
 
@@ -137,18 +139,21 @@
       </div>
     </section>
 
-    <!-- Settings view -->
-    <section id="view-settings" class="view" hidden>
-      <header class="page-header">
-        <div>
-          <h1>Settings</h1>
-          <p>Everything in one place. Everything is saved on this computer.</p>
-        </div>
-        <button class="ghost-btn back-btn" data-back type="button"></button>
-      </header>
-      <div class="page-body" id="settings-body"></div>
-    </section>
   </main>
+</div>
+
+<!-- Settings popup: opened by the tiny circle gear button, over the app -->
+<div id="settings-popup" hidden>
+  <div class="settings-popup-panel" role="dialog" aria-modal="true" aria-label="Settings">
+    <header class="settings-popup-head">
+      <div>
+        <h1>Settings</h1>
+        <p>Everything in one place. Everything is saved on this computer.</p>
+      </div>
+      <button id="settings-close" class="settings-close-btn" type="button" title="Close settings" aria-label="Close settings"></button>
+    </header>
+    <div id="settings-body"></div>
+  </div>
 </div>
 
 <div id="modal-root"></div>
