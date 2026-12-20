@@ -28,7 +28,18 @@
       "renderer/**/*",
       "shared/**/*",
       "assets/**/*",
-      "package.json"
+      "package.json",
+      "node_modules/@mlc-ai/web-llm/lib/index.js",
+      "node_modules/@mlc-ai/web-llm/package.json",
+      "node_modules/@mlc-ai/web-llm/LICENSE",
+      "!node_modules/@mlc-ai/web-tokenizers/**",
+      "!node_modules/@mlc-ai/web-xgrammar/**",
+      "!node_modules/@mlc-ai/web-runtime/**",
+      "!node_modules/@types/**",
+      "!node_modules/@webgpu/**",
+      "!node_modules/loglevel/**",
+      "!node_modules/**/*.d.ts",
+      "!node_modules/**/*.map"
     ],
     "linux": {
       "artifactName": "MindLoom-${version}-${arch}.${ext}",
@@ -109,7 +120,7 @@
       ]
     }
   },
-  "description": "MindLoom \u2014 free local AI desktop app. Chat, deep thinking, image understanding and free web search with Ollama models on your own computer.",
+  "description": "MindLoom \u2014 free local AI desktop app. Built-in models inside the app (no Ollama needed), plus Ollama models, chat, deep thinking, image understanding, skills, connectors and free web search.",
   "devDependencies": {
     "electron": "^34.5.8",
     "electron-builder": "^26.18.0"
@@ -136,5 +147,8 @@
     "test": "node --test test/core.test.js"
   },
   "version": "1.0.0",
-  "desktopName": "mindloom"
+  "desktopName": "mindloom",
+  "dependencies": {
+    "@mlc-ai/web-llm": "0.2.89"
+  }
 }
