@@ -1,0 +1,154 @@
+{
+  "author": "Makerxm800",
+  "build": {
+    "appId": "com.makerxm800.mindloom",
+    "copyright": "Copyright \u00a9 2026 Makerxm800",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "dmg": {
+      "contents": [
+        {
+          "x": 130,
+          "y": 200
+        },
+        {
+          "path": "/Applications",
+          "type": "link",
+          "x": 400,
+          "y": 200
+        }
+      ],
+      "iconSize": 110,
+      "title": "MindLoom ${version}"
+    },
+    "files": [
+      "electron/**/*",
+      "renderer/**/*",
+      "shared/**/*",
+      "assets/**/*",
+      "package.json",
+      "node_modules/@mlc-ai/web-llm/lib/index.js",
+      "node_modules/@mlc-ai/web-llm/package.json",
+      "node_modules/@mlc-ai/web-llm/LICENSE",
+      "!node_modules/@mlc-ai/web-tokenizers/**",
+      "!node_modules/@mlc-ai/web-xgrammar/**",
+      "!node_modules/@mlc-ai/web-runtime/**",
+      "!node_modules/@types/**",
+      "!node_modules/@webgpu/**",
+      "!node_modules/loglevel/**",
+      "!node_modules/**/*.d.ts",
+      "!node_modules/**/*.map"
+    ],
+    "linux": {
+      "artifactName": "MindLoom-${version}-${arch}.${ext}",
+      "category": "Utility;Education",
+      "icon": "build/icon.png",
+      "maintainer": "Makerxm800",
+      "synopsis": "Free local AI desktop app powered by Ollama",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "AppImage"
+        },
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "deb"
+        }
+      ],
+      "syncDesktopName": true
+    },
+    "mac": {
+      "artifactName": "MindLoom-${version}-${arch}-mac.${ext}",
+      "category": "public.app-category.productivity",
+      "extendInfo": {
+        "NSHighResolutionCapable": true,
+        "NSMicrophoneUsageDescription": "MindLoom uses the microphone only when you tap dictation in the message box."
+      },
+      "icon": "build/icon.icns",
+      "identity": null,
+      "target": [
+        {
+          "arch": [
+            "x64",
+            "arm64"
+          ],
+          "target": "dmg"
+        },
+        {
+          "arch": [
+            "x64",
+            "arm64"
+          ],
+          "target": "zip"
+        }
+      ]
+    },
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "shortcutName": "MindLoom"
+    },
+    "portable": {
+      "artifactName": "MindLoom-${version}-${arch}-portable.${ext}"
+    },
+    "productName": "MindLoom",
+    "publish": null,
+    "win": {
+      "artifactName": "MindLoom-${version}-${arch}-setup.${ext}",
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "nsis"
+        },
+        {
+          "arch": [
+            "x64"
+          ],
+          "target": "portable"
+        }
+      ]
+    }
+  },
+  "description": "MindLoom \u2014 free local AI desktop app. Built-in models inside the app (no Ollama needed), plus Ollama models, chat, deep thinking, image understanding, skills, connectors and free web search.",
+  "devDependencies": {
+    "electron": "^34.5.8",
+    "electron-builder": "^26.18.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "homepage": "https://github.com/Makerxm800/MindLoom",
+  "license": "MIT",
+  "main": "electron/main.js",
+  "name": "mindloom",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Makerxm800/MindLoom.git"
+  },
+  "scripts": {
+    "dist": "electron-builder",
+    "dist:linux": "electron-builder --linux",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "icons": "python3 tools/make_icons.py",
+    "smoke": "node tools/smoke.js",
+    "start": "electron .",
+    "test": "node --test test/core.test.js"
+  },
+  "version": "1.0.0",
+  "desktopName": "mindloom",
+  "dependencies": {
+    "@mlc-ai/web-llm": "0.2.89"
+  }
+}

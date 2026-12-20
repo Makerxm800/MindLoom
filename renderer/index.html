@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-accent="violet" data-font="normal">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; font-src 'self' data:; frame-src 'self' blob: mindloom-artifact:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MindLoom — free local AI</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <img src="../assets/icon.png" alt="" class="brand-icon">
+      <div class="brand-text">
+        <div class="brand-name">MindLoom</div>
+        <div class="brand-sub">Free local AI</div>
+      </div>
+    </div>
+    <button id="new-chat-btn" class="primary-btn full" type="button"></button>
+    <div class="search-box">
+      <span id="search-icon"></span>
+      <input id="chat-search" type="text" placeholder="Search chats" autocomplete="off">
+    </div>
+    <div id="projects-box"></div>
+    <nav id="chat-list" aria-label="Chats"></nav>
+    <div class="sidebar-foot">
+      <button id="nav-models" class="nav-btn" type="button"></button>
+      <button id="nav-settings" class="nav-btn" type="button"></button>
+      <div id="status-pill" class="status-pill" title="Ollama status"></div>
+    </div>
+  </aside>
+
+  <main id="main">
+    <!-- Chat view -->
+    <section id="view-chat" class="view">
+      <div id="chat-tabs" aria-label="Open chats"></div>
+      <header id="chat-header">
+        <div class="ai-identity">
+          <img src="../assets/icon.png" alt="" class="ai-avatar">
+          <div>
+            <div id="ai-name" class="ai-name">Free AI Assistant</div>
+            <div id="ai-model-line" class="ai-model-line">Your free AI, on your computer</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <div id="mode-switch" role="tablist" aria-label="Chat or Agent mode">
+            <button id="mode-chat" type="button">Chat</button>
+            <button id="mode-agent" type="button">Agent</button>
+          </div>
+          <button id="browser-open-btn" class="ghost-btn" type="button" title="Open the built-in web browser"></button>
+          <label class="model-picker-wrap" title="Provider — the free local AI is the default">
+            <span>Provider</span>
+            <select id="provider-picker"></select>
+          </label>
+          <label class="model-picker-wrap" title="Choose which AI model answers">
+            <span id="model-picker-label">AI model</span>
+            <select id="model-picker"></select>
+          </label>
+          <button id="export-chat-btn" class="ghost-btn" type="button" title="Export this chat as Markdown"></button>
+        </div>
+      </header>
+
+      <div id="agent-bar" hidden></div>
+      <div id="onboarding"></div>
+      <div id="chat-split">
+        <div id="messages" aria-live="polite"></div>
+        <aside id="artifact-panel" hidden></aside>
+        <aside id="browser-panel" hidden>
+          <div id="browser-tabs"></div>
+          <div id="browser-toolbar">
+            <button id="browser-back" class="icon-btn" type="button" title="Back"></button>
+            <button id="browser-forward" class="icon-btn" type="button" title="Forward"></button>
+            <button id="browser-reload" class="icon-btn" type="button" title="Reload / stop"></button>
+            <input id="browser-address" type="text" placeholder="Type a web address or search words" autocomplete="off" spellcheck="false">
+            <button id="browser-ask" class="chip-toggle" type="button" title="Ask the AI about this page">Ask AI</button>
+            <button id="browser-system" class="icon-btn" type="button" title="Open in your normal browser"></button>
+            <button id="browser-close" class="icon-btn" type="button" title="Close browser panel"></button>
+          </div>
+          <div id="browser-loading" hidden><i></i></div>
+          <div id="browser-title"></div>
+          <div id="browser-viewport"></div>
+        </aside>
+      </div>
+
+      <div id="composer-wrap">
+        <div id="active-skills"></div>
+        <div id="attachments"></div>
+        <div id="composer">
+          <textarea id="composer-input" rows="1" placeholder="Message your free AI…  (Enter to send, Shift+Enter for a new line)"></textarea>
+          <div class="composer-row">
+            <div class="composer-tools">
+              <button id="screenshot-btn" class="tool-btn" type="button" title="Screenshot your screen and attach it for the AI to see"></button>
+              <button id="prompts-btn" class="tool-btn" type="button" title="Saved prompts"></button>
+              <button id="skills-btn" class="tool-btn" type="button" title="Skills for this chat (or type /skill)"></button>
+              <button id="attach-btn" class="tool-btn" type="button" title="Attach an image or a text file"></button>
+              <button id="mic-btn" class="tool-btn" type="button" title="Dictate with your voice"></button>
+              <button id="think-toggle" class="chip-toggle" type="button" title="Deep thinking: the AI reasons step by step before answering"></button>
+              <button id="web-toggle" class="chip-toggle" type="button" title="Search the web free for fresh information (internet needed)"></button>
+              <button id="image-toggle" class="chip-toggle" type="button" title="Create an image from your description (free online service, internet needed)"></button>
+            </div>
+            <button id="send-btn" class="send-btn" type="button" title="Send"></button>
+            <button id="stop-btn" class="send-btn stop" type="button" title="Stop" hidden></button>
+          </div>
+        </div>
+        <div class="composer-hint">Free forever. No API key. No account. Chat, thinking and images work offline on your computer — internet is only for the first model download and optional web search.</div>
+      </div>
+      <input id="file-input" type="file" multiple hidden accept="image/*,.txt,.md,.markdown,.json,.csv,.log,.js,.ts,.py,.html,.css,.xml,.yml,.yaml,.ini,.toml,.sh,.bat,.c,.cpp,.h,.java,.rs,.go,.rb,.php">
+    </section>
+
+    <!-- Models view -->
+    <section id="view-models" class="view" hidden>
+      <header class="page-header">
+        <div>
+          <h1>AI models</h1>
+          <p>Downloaded models run 100% on your computer, free and offline. Built-in models run inside MindLoom itself; Ollama models use the free Ollama app. The default AI is all most people need — the rest are optional extras.</p>
+        </div>
+        <button class="ghost-btn back-btn" data-back type="button"></button>
+      </header>
+      <div class="page-body">
+        <h2>Built-in models (no Ollama needed)</h2>
+        <div id="builtin-models"></div>
+        <h2>Ollama models</h2>
+        <div id="models-status"></div>
+        <h2>Your downloaded Ollama models</h2>
+        <div id="installed-models"></div>
+        <h2>Download more (free, from Ollama)</h2>
+        <div id="catalog-models"></div>
+        <h2>Custom model</h2>
+        <div class="card custom-model">
+          <p>Know another Ollama model name? Type it exactly, for example <code>llama3.2:3b</code>.</p>
+          <div class="inline-form">
+            <input id="custom-model-input" type="text" placeholder="model name, e.g. llama3.2:3b" autocomplete="off" spellcheck="false">
+            <button id="custom-model-btn" class="primary-btn" type="button">Download</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings view -->
+    <section id="view-settings" class="view" hidden>
+      <header class="page-header">
+        <div>
+          <h1>Settings</h1>
+          <p>Everything in one place. Everything is saved on this computer.</p>
+        </div>
+        <button class="ghost-btn back-btn" data-back type="button"></button>
+      </header>
+      <div class="page-body" id="settings-body"></div>
+    </section>
+  </main>
+</div>
+
+<div id="modal-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+<div id="context-menu" hidden></div>
+
+<script src="../shared/brand.js"></script>
+<script src="../shared/catalog.js"></script>
+<script src="../shared/markdown.js"></script>
+<script src="../shared/settings.js"></script>
+<script src="../shared/providers.js"></script>
+<script src="../shared/openai-parse.js"></script>
+<script src="../shared/memory.js"></script>
+<script src="../shared/tools.js"></script>
+<script src="../shared/projects.js"></script>
+<script src="../shared/artifacts.js"></script>
+<script src="../shared/browser-url.js"></script>
+<script src="../shared/connectors.js"></script>
+<script src="../shared/builtin-models.js"></script>
+<script src="../shared/skills.js"></script>
+<script src="../shared/tabs.js"></script>
+<script src="../shared/google.js"></script>
+<script src="../shared/settings-centre.js"></script>
+<script src="icons.js"></script>
+<script src="builtin-engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
