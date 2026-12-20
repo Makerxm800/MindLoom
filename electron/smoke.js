@@ -169,6 +169,8 @@ async function docsRun(win) {
   await sleep(700);
   await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('models.png');
+  await js("window.__mindloom.showView('chat'); document.querySelector('#toast-root').innerHTML=''; 'ok'");
+  await sleep(400);
   await js("window.__mindloom.openSettingsSection('assistant'); 'ok'");
   await sleep(600);
   await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
@@ -482,9 +484,20 @@ async function run(win) {
   const savedFiles = saveDir && fs.existsSync(saveDir) ? fs.readdirSync(saveDir) : [];
   check('artifact save-to-file', savedFiles.length > 0, savedFiles.join(','));
 
-  // Settings centre: left nav, sections, search
-  await js("window.__mindloom.showView('settings')");
+  // Settings centre: tiny circle gear button opens it; left nav, sections, search
+  const circle = await js(`(() => {
+    const b = document.querySelector('#nav-settings');
+    const r = b.getBoundingClientRect();
+    return { w: Math.round(r.width), h: Math.round(r.height),
+      radius: getComputedStyle(b).borderRadius,
+      label: b.getAttribute('aria-label'), title: b.title, text: b.textContent.trim() };
+  })()`);
+  check('settings is a tiny circle button', circle.w === circle.h && circle.w <= 40 && circle.label === 'Settings' && circle.title === 'Settings' && circle.text === '',
+    JSON.stringify(circle));
+  await js("document.querySelector('#nav-settings').click(); 'ok'");
   await waitFor('settings centre nav', "document.querySelectorAll('.settings-nav-btn').length === 11");
+  const settingsOpen = await js("!document.querySelector('#settings-popup').hidden && !document.querySelector('#view-chat').hidden && !document.querySelector('#view-settings') && document.querySelector('#nav-settings').classList.contains('active') && document.querySelector('#nav-settings').getAttribute('aria-pressed') === 'true'");
+  check('circle button opens settings popup over chat (no settings page/tab)', settingsOpen);
   check('settings centre has 11 sections', true);
   await js(`(() => {
     const input = document.querySelector('.settings-search input');
@@ -497,7 +510,37 @@ async function run(win) {
   await sleep(400);
   const appearanceVisible = await js("!document.querySelector('.settings-pane[data-section=\"appearance\"]').hidden");
   check('settings search jumps to Appearance', appearanceVisible);
+  const calmFlip = await js(`(() => {
+    const rows = [...document.querySelectorAll('.settings-pane[data-section="appearance"] .field-row')];
+    const row = rows.find((r) => r.textContent.includes('Calm Motion')) || document.querySelector('.settings-pane[data-section="appearance"]');
+    const input = row.querySelector('.switch input');
+    if (!input) return 'no-switch';
+    const before = window.__mindloom.state().settings.calmMotion;
+    input.click();
+    const mid = window.__mindloom.state().settings.calmMotion;
+    input.click();
+    const after = window.__mindloom.state().settings.calmMotion;
+    return before + '->' + mid + '->' + after;
+  })()`);
+  check('settings toggle still works (Calm Motion flips and restores)', /^(true|false)->(true|false)->\1$/.test(calmFlip) && !calmFlip.includes('->' + calmFlip.split('->')[0] + '->' + calmFlip.split('->')[0]), calmFlip);
   await shot('12-settings-centre.png');
+  // Popup close paths: Esc, click-outside, close button; circle reopens each time
+  await js("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); 'ok'");
+  await sleep(250);
+  check('Esc closes settings popup', await js("document.querySelector('#settings-popup').hidden && document.querySelector('#nav-settings').getAttribute('aria-pressed') === 'false'"));
+  await js("document.querySelector('#nav-settings').click(); 'ok'");
+  await sleep(350);
+  await js("document.querySelector('#settings-popup').dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); 'ok'");
+  await sleep(250);
+  check('click-outside closes settings popup', await js("document.querySelector('#settings-popup').hidden"));
+  await js("document.querySelector('#nav-settings').click(); 'ok'");
+  await sleep(350);
+  await js("document.querySelector('#settings-close').click(); 'ok'");
+  await sleep(250);
+  check('close button closes settings popup', await js("document.querySelector('#settings-popup').hidden"));
+  await js("document.querySelector('#nav-settings').click(); 'ok'");
+  await waitFor('settings popup reopened', "!document.querySelector('#settings-popup').hidden && document.querySelectorAll('.settings-nav-btn').length === 11");
+  check('circle button reopens settings popup', true);
 
   // Connectors centre: cards, categories, search, connect modal (Google + Roblox)
   await js("window.__mindloom.openSettingsSection('connectors')");
