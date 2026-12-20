@@ -178,7 +178,8 @@ test('providers: preset integrity', () => {
   assert.strictEqual(PROVIDERS[0].needsKey, false);
   for (const p of PROVIDERS) {
     assert.ok(['free-local', 'free-tier', 'your-key'].includes(p.type), p.id + ' type');
-    assert.ok(/^https?:\/\//.test(p.baseUrl), p.id + ' baseUrl ' + p.baseUrl);
+    if (p.builtin) assert.strictEqual(p.baseUrl, '', 'builtin has no server URL');
+    else assert.ok(/^https?:\/\//.test(p.baseUrl), p.id + ' baseUrl ' + p.baseUrl);
     assert.ok(p.name && p.blurb, p.id + ' fields');
     if (p.type === 'free-local' && p.id !== 'custom') assert.strictEqual(p.needsKey, false, p.id);
     if (p.needsKey) assert.ok(/^https:\/\//.test(p.keyUrl), p.id + ' keyUrl');
@@ -187,6 +188,8 @@ test('providers: preset integrity', () => {
   assert.strictEqual(providerById('anthropic').baseUrl, 'https://api.anthropic.com/v1');
   assert.strictEqual(providerById('gemini').baseUrl, 'https://generativelanguage.googleapis.com/v1beta/openai');
   assert.ok(providerById('custom'));
+  assert.strictEqual(providerById('builtin').name, 'MindLoom Built-in');
+  assert.strictEqual(providerById('builtin').needsKey, false);
 });
 
 test('sse parser: content + reasoning separation, done, usage', () => {
@@ -481,4 +484,338 @@ test('mcp: json-rpc framing + fake stdio server (roblox-style)', async () => {
   } finally {
     client.stop();
   }
+});
+
+// ---------- Round 2 ----------
+const builtin = require('../shared/builtin-models');
+const skills = require('../shared/skills');
+const tabs = require('../shared/tabs');
+const google = require('../shared/google');
+const settingsCentre = require('../shared/settings-centre');
+const { createGoogleClient } = require('../electron/google');
+
+test('builtin models: catalog integrity + honest caps', () => {
+  const ids = builtin.BUILTIN_MODELS.map((m) => m.id);
+  assert.strictEqual(new Set(ids).size, ids.length);
+  assert.ok(builtin.BUILTIN_MODELS.length >= 8);
+  for (const m of builtin.BUILTIN_MODELS) {
+    assert.ok(m.id.endsWith('-MLC'), m.id + ' is a WebLLM id');
+    assert.ok(m.sizeGB > 0 && m.vramGB > 0 && m.label && m.blurb && m.note, m.id + ' fields');
+    for (const cap of m.caps) assert.ok(['vision', 'thinking', 'tools', 'code'].includes(cap), m.id + ' cap');
+  }
+  // Only the vision model claims vision; only Hermes claims tools.
+  assert.deepStrictEqual(builtin.BUILTIN_MODELS.filter((m) => m.caps.includes('vision')).map((m) => m.id),
+    ['Phi-3.5-vision-instruct-q4f16_1-MLC']);
+  assert.deepStrictEqual(builtin.BUILTIN_MODELS.filter((m) => m.caps.includes('tools')).map((m) => m.id),
+    ['Hermes-3-Llama-3.1-8B-q4f16_1-MLC']);
+  assert.ok(builtin.builtinCaps('Qwen3-4B-q4f16_1-MLC').includes('thinking'));
+  assert.ok(!builtin.builtinCaps('Llama-3.2-1B-Instruct-q4f16_1-MLC').includes('vision'));
+  assert.strictEqual(builtin.BUILTIN_MODELS.filter((m) => m.recommended).length, 1);
+});
+
+test('builtin models: store validation + download state machine', () => {
+  const store = builtin.validateBuiltinStore({
+    downloaded: ['Qwen3-4B-q4f16_1-MLC', 'nope-model', 'Qwen3-4B-q4f16_1-MLC'],
+    currentModel: 'nope-model', isDefault: true
+  });
+  assert.deepStrictEqual(store.downloaded, ['Qwen3-4B-q4f16_1-MLC']);
+  assert.strictEqual(store.currentModel, 'Qwen3-4B-q4f16_1-MLC');
+  assert.strictEqual(store.isDefault, true);
+  assert.deepStrictEqual(builtin.validateBuiltinStore('junk'), { downloaded: [], currentModel: '', isDefault: false });
+  let st = builtin.builtinDownloadReducer(null, { type: 'start' });
+  assert.strictEqual(st.status, 'downloading');
+  st = builtin.builtinDownloadReducer(st, { type: 'progress', progress: 0.4, text: 'Fetching param cache' });
+  assert.strictEqual(st.progress, 0.4);
+  st = builtin.builtinDownloadReducer(st, { type: 'progress', progress: 0.2, text: 'Fetching' });
+  assert.strictEqual(st.progress, 0.4, 'progress never goes backwards');
+  st = builtin.builtinDownloadReducer(st, { type: 'progress', progress: 1, text: 'Loading GPU shader modules' });
+  assert.strictEqual(st.status, 'loading');
+  st = builtin.builtinDownloadReducer(st, { type: 'cancel' });
+  assert.strictEqual(st.status, 'cancelling');
+  assert.ok(builtin.builtinIsBusy(st));
+  st = builtin.builtinDownloadReducer(st, { type: 'cancelled' });
+  assert.strictEqual(st.status, 'idle');
+  st = builtin.builtinDownloadReducer({ status: 'downloading', progress: 0.5 }, { type: 'error', error: 'boom' });
+  assert.strictEqual(st.status, 'error');
+  assert.strictEqual(st.error, 'boom');
+  assert.ok(/Ollama/.test(builtin.builtinUnavailableReason({ ok: false, reason: 'no-webgpu' })));
+  assert.strictEqual(builtin.builtinUnavailableReason({ ok: true }), '');
+});
+
+test('builtin models: think-tag stream splitter', () => {
+  const sp = builtin.createThinkSplitter();
+  let out = sp.feed('<thi');
+  assert.deepStrictEqual(out, { thinking: '', content: '' });
+  out = sp.feed('nk>reasoning here</thi');
+  assert.strictEqual(out.thinking, 'reasoning here');
+  out = sp.feed('nk>Answer **now**');
+  assert.strictEqual(out.content, 'Answer **now**');
+  const sp2 = builtin.createThinkSplitter();
+  assert.strictEqual(sp2.feed('Plain answer').content, 'Plain answer');
+  const sp3 = builtin.createThinkSplitter();
+  const first = sp3.feed('<think>unfinished');
+  assert.strictEqual(first.thinking + sp3.flush().thinking, 'unfinished');
+});
+
+test('connectors: registry categories, status, search filter', () => {
+  const entries = connectors.connectorRegistry({
+    settings: { memoryEnabled: true, agentBrowserEnabled: true, webSearchDefault: false, agentToolsFilesRead: true, agentScreenshots: true },
+    connectorStore: { github: { enabled: true, token: 'tok', account: 'sam' } },
+    googleStore: { gmail: { enabled: true, clientId: 'cid', refreshToken: 'rt', account: 'sam@example.com' } },
+    mcpServers: [
+      { id: 'roblox-studio', name: 'Roblox Studio', preset: 'roblox-studio', enabled: true, type: 'stdio', command: 'x', args: [] },
+      { id: 'mine', name: 'My Server', preset: '', enabled: false, type: 'http', url: 'https://example.com/mcp', command: '', args: [] }
+    ],
+    googleServices: google.GOOGLE_SERVICES
+  });
+  const byId = Object.fromEntries(entries.map((e) => [e.id, e]));
+  assert.strictEqual(byId['token-github'].status, 'connected');
+  assert.strictEqual(byId['token-github'].account, 'sam');
+  assert.strictEqual(byId['token-github'].category, 'developer');
+  assert.strictEqual(byId['google-gmail'].status, 'connected');
+  assert.strictEqual(byId['google-gmail'].account, 'sam@example.com');
+  assert.strictEqual(byId['google-drive'].status, 'not-connected');
+  assert.strictEqual(byId['token-discord'].category, 'chat');
+  assert.strictEqual(byId['preset-roblox-studio'].category, 'games');
+  assert.strictEqual(byId['mcp-mine'].category, 'custom');
+  assert.strictEqual(byId['builtin-memory'].status, 'on');
+  assert.strictEqual(byId['builtin-websearch'].status, 'off');
+  for (const cat of ['builtin', 'google', 'productivity', 'developer', 'chat', 'games', 'custom']) {
+    assert.ok(entries.some((e) => e.category === cat), 'category ' + cat);
+  }
+  assert.ok(connectors.filterConnectors(entries, 'gmail', 'all').some((e) => e.id === 'google-gmail'));
+  assert.ok(connectors.filterConnectors(entries, '', 'google').every((e) => e.category === 'google'));
+  assert.strictEqual(connectors.filterConnectors(entries, 'zzzz', 'all').length, 0);
+});
+
+test('google: OAuth URL, redirect parse, token parse, refresh decision', () => {
+  const url = google.buildGoogleAuthUrl({
+    clientId: 'cid.apps.googleusercontent.com',
+    redirectUri: 'http://127.0.0.1:54321/oauth2callback',
+    scopes: google.GOOGLE_SCOPES.gmail, state: 'state123'
+  });
+  const parsed = new URL(url);
+  assert.strictEqual(parsed.origin + parsed.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.strictEqual(parsed.searchParams.get('client_id'), 'cid.apps.googleusercontent.com');
+  assert.strictEqual(parsed.searchParams.get('redirect_uri'), 'http://127.0.0.1:54321/oauth2callback');
+  assert.strictEqual(parsed.searchParams.get('access_type'), 'offline');
+  assert.ok(parsed.searchParams.get('scope').includes('gmail.readonly'));
+  assert.ok(parsed.searchParams.get('scope').includes('gmail.send'));
+  assert.deepStrictEqual(
+    google.parseOAuthRedirect('http://127.0.0.1:54321/oauth2callback?code=abc&state=state123', 'state123'),
+    { ok: true, code: 'abc' });
+  assert.strictEqual(google.parseOAuthRedirect('http://127.0.0.1/x?code=abc&state=wrong', 'state123').ok, false);
+  assert.strictEqual(google.parseOAuthRedirect('http://127.0.0.1/x?error=access_denied', 's').ok, false);
+  const tok = google.parseTokenResponse({ access_token: 'at', refresh_token: 'rt', expires_in: 3600 }, 1000000);
+  assert.strictEqual(tok.ok, true);
+  assert.strictEqual(tok.expiresAt, 1000000 + 3600000);
+  assert.strictEqual(google.parseTokenResponse({ error: 'invalid_grant', error_description: 'bad' }).ok, false);
+  assert.strictEqual(google.tokenNeedsRefresh({ accessToken: 'at', expiresAt: Date.now() + 3600000 }), false);
+  assert.strictEqual(google.tokenNeedsRefresh({ accessToken: 'at', expiresAt: Date.now() - 1000 }), true);
+  assert.strictEqual(google.tokenNeedsRefresh({}), true);
+  const store = google.validateGoogleStore({ gmail: { enabled: true, clientId: ' cid ', refreshToken: 'rt' }, evil: { refreshToken: 'x' } });
+  assert.strictEqual(store.gmail.clientId, 'cid');
+  assert.strictEqual(store.evil, undefined);
+  const defs = google.googleToolDefinitions({ gmail: { enabled: true, refreshToken: 'rt' }, drive: { enabled: false, refreshToken: 'rt' } })
+    .map((d) => d.function.name);
+  assert.ok(defs.includes('gmail_send'));
+  assert.ok(!defs.includes('drive_search'));
+});
+
+test('google: API shapes — gmail parse/send, drive, calendar', () => {
+  assert.ok(google.gmailSearchUrl('from:anna invoice', 5).includes('q=from%3Aanna%20invoice'));
+  const msg = google.parseGmailMessage({
+    id: 'm1', snippet: 'hi there',
+    payload: {
+      headers: [{ name: 'From', value: 'Anna <a@example.com>' }, { name: 'Subject', value: 'Invoice' }],
+      mimeType: 'multipart/alternative',
+      parts: [{ mimeType: 'text/plain', body: { data: google.encodeBase64Url('Hello body') } }]
+    }
+  });
+  assert.strictEqual(msg.subject, 'Invoice');
+  assert.strictEqual(msg.body, 'Hello body');
+  const raw = google.decodeBase64Url(google.buildGmailSendRaw({ to: 'a@example.com', subject: 'Hi\nBcc: evil', body: 'Text' }));
+  assert.ok(raw.includes('To: a@example.com'));
+  assert.ok(!/^Bcc:/m.test(raw), 'header injection stripped');
+  assert.ok(google.driveSearchUrl("o'brien").includes('drive'));
+  assert.deepStrictEqual(google.driveReadPlan({ mimeType: 'application/vnd.google-apps.document' }), { kind: 'export', mimeType: 'text/plain' });
+  assert.strictEqual(google.driveReadPlan({ mimeType: 'application/pdf' }).kind, 'unsupported');
+  const events = google.parseCalendarEvents({ items: [{ id: 'e1', summary: 'Dentist', start: { dateTime: '2026-12-20T15:00:00Z' }, end: { dateTime: '2026-12-20T16:00:00Z' } }] });
+  assert.strictEqual(events[0].title, 'Dentist');
+  const ev = google.buildCalendarEvent({ title: 'Dentist', start: '2026-12-20T15:00:00', end: '2026-12-20T16:00:00' });
+  assert.strictEqual(ev.summary, 'Dentist');
+  assert.strictEqual(ev.start.dateTime, '2026-12-20T15:00:00');
+});
+
+test('google: client mock — refresh, gmail search/send, calendar create', async () => {
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, opts: opts || {} });
+    let data = {};
+    if (url.includes('oauth2.googleapis.com/token')) data = { access_token: 'fresh-at', expires_in: 3600 };
+    else if (url.includes('/messages?q=')) data = { messages: [{ id: 'm1' }] };
+    else if (url.includes('/messages/m1')) data = { id: 'm1', snippet: 's', payload: { headers: [{ name: 'Subject', value: 'Invoice' }], mimeType: 'text/plain', body: { data: google.encodeBase64Url('Body text') } } };
+    else if (url.endsWith('/messages/send')) data = { id: 'sent1' };
+    else if (url.includes('/calendar/v3/calendars/primary/events') && opts.method === 'POST') data = { id: 'ev1', htmlLink: 'https://calendar.google.com/ev1' };
+    else if (url.includes('/calendar/v3/calendars/primary/events')) data = { items: [{ id: 'e1', summary: 'Dentist', start: { dateTime: '2026-12-20T15:00:00Z' }, end: {} }] };
+    else if (url.includes('/drive/v3/files?q=')) data = { files: [{ id: 'f1', name: 'Notes', mimeType: 'application/vnd.google-apps.document' }] };
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  };
+  const client = createGoogleClient(mockFetch);
+  const staleCfg = { clientId: 'cid', clientSecret: 'secret', accessToken: 'old', refreshToken: 'rt', expiresAt: Date.now() - 1000 };
+  const search = await client.runTool('gmail', staleCfg, 'gmail_search', { query: 'invoice' });
+  assert.strictEqual(search.ok, true);
+  assert.strictEqual(search.result.messages[0].subject, 'Invoice');
+  assert.strictEqual(search.tokens.accessToken, 'fresh-at', 'refreshed tokens returned for persistence');
+  assert.strictEqual(search.tokens.refreshToken, 'rt', 'refresh token preserved');
+  const tokenCall = calls.find((c) => c.url.includes('oauth2.googleapis.com/token'));
+  assert.ok(String(tokenCall.opts.body).includes('grant_type=refresh_token'));
+  const freshCfg = { ...staleCfg, accessToken: 'fresh-at', expiresAt: Date.now() + 3600000 };
+  const sent = await client.runTool('gmail', freshCfg, 'gmail_send', { to: 'a@example.com', subject: 'Hi', body: 'Text' });
+  assert.strictEqual(sent.result.sent, true);
+  const badSend = await client.runTool('gmail', freshCfg, 'gmail_send', { to: 'not-an-email', subject: 'Hi', body: 'Text' });
+  assert.strictEqual(badSend.ok, false);
+  const created = await client.runTool('calendar', freshCfg, 'calendar_create_event',
+    { title: 'Dentist', start: '2026-12-20T15:00:00', end: '2026-12-20T16:00:00' });
+  assert.strictEqual(created.result.created, true);
+  const drive = await client.runTool('drive', freshCfg, 'drive_search', { query: 'notes' });
+  assert.strictEqual(drive.result.files[0].name, 'Notes');
+  const notConnected = await client.runTool('gmail', {}, 'gmail_search', { query: 'x' });
+  assert.strictEqual(notConnected.ok, false);
+});
+
+test('discord: request shapes (mock HTTP)', async () => {
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, opts: opts || {} });
+    let data = {};
+    if (url.endsWith('/users/@me')) data = { username: 'mindloom-bot' };
+    else if (url.endsWith('/users/@me/guilds')) data = [{ id: '111111111', name: 'My Server' }];
+    else if (url.includes('/guilds/111111111/channels')) data = [
+      { id: '222222222', name: 'general', type: 0 }, { id: '333333333', name: 'voice', type: 2 }];
+    else if (url.includes('/channels/222222222/messages') && opts.method === 'POST') data = { id: '999' };
+    else if (url.includes('/channels/222222222/messages')) data = [{ author: { username: 'sam' }, content: 'hello discord', timestamp: '2026-12-19T00:00:00Z' }];
+    return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+  };
+  const client = createConnectorClient(mockFetch);
+  const t = await client.testConnector('discord', { token: 'bottok' });
+  assert.ok(t.message.includes('mindloom-bot'));
+  assert.strictEqual(calls[0].opts.headers.Authorization, 'Bot bottok');
+  const servers = await client.runConnectorTool('discord', { token: 'bottok' }, 'discord_list_servers', {});
+  assert.strictEqual(servers.result.servers[0].name, 'My Server');
+  const channels = await client.runConnectorTool('discord', { token: 'bottok' }, 'discord_list_channels', { guildId: '111111111' });
+  assert.deepStrictEqual(channels.result.channels.map((c) => c.name), ['general']);
+  const msgs = await client.runConnectorTool('discord', { token: 'bottok' }, 'discord_read_messages', { channelId: '222222222' });
+  assert.strictEqual(msgs.result.messages[0].text, 'hello discord');
+  const sent = await client.runConnectorTool('discord', { token: 'bottok' }, 'discord_send_message', { channelId: '222222222', text: 'hi' });
+  assert.strictEqual(sent.result.sent, true);
+  const bad = await client.runConnectorTool('discord', { token: 'bottok' }, 'discord_read_messages', { channelId: 'general' });
+  assert.strictEqual(bad.ok, false);
+});
+
+test('tabs: open/close/pin/group/reorder/close-others/prune + persistence shape', () => {
+  let n = 0;
+  const makeId = () => 't' + (++n);
+  let store = tabs.validateTabStore(null);
+  store = tabs.openTab(store, 'chat-a', makeId);
+  store = tabs.openTab(store, 'chat-b', makeId);
+  store = tabs.openTab(store, 'chat-c', makeId);
+  assert.strictEqual(store.tabs.length, 3);
+  assert.strictEqual(tabs.activeTab(store).chatId, 'chat-c');
+  store = tabs.openTab(store, 'chat-a', makeId);
+  assert.strictEqual(store.tabs.length, 3, 'reopening focuses existing tab');
+  assert.strictEqual(tabs.activeTab(store).chatId, 'chat-a');
+  const tabB = tabs.tabForChat(store, 'chat-b');
+  store = tabs.setTabPinned(store, tabB.id, true);
+  assert.strictEqual(store.tabs[0].chatId, 'chat-b', 'pinned first');
+  const tabA = tabs.tabForChat(store, 'chat-a');
+  store = tabs.createGroup(store, tabA.id, 'Work', 'teal', makeId);
+  assert.strictEqual(store.groups.length, 1);
+  assert.strictEqual(store.groups[0].name, 'Work');
+  const tabC = tabs.tabForChat(store, 'chat-c');
+  store = tabs.assignTabToGroup(store, tabC.id, store.groups[0].id);
+  store = tabs.updateGroup(store, store.groups[0].id, { collapsed: true, color: 'rose' });
+  assert.strictEqual(store.groups[0].collapsed, true);
+  assert.strictEqual(store.groups[0].color, 'rose');
+  // Round-trip through JSON like localStorage.
+  const restored = tabs.validateTabStore(JSON.parse(JSON.stringify(store)));
+  assert.strictEqual(restored.tabs.length, 3);
+  assert.strictEqual(restored.groups[0].collapsed, true);
+  assert.strictEqual(restored.tabs[0].pinned, true);
+  // Reorder within unpinned zone; pinned zone protected.
+  const orderBefore = restored.tabs.map((t) => t.chatId).join(',');
+  let moved = tabs.moveTab(restored, tabs.tabForChat(restored, 'chat-c').id, tabs.tabForChat(restored, 'chat-a').id);
+  assert.notStrictEqual(moved.tabs.map((t) => t.chatId).join(','), orderBefore);
+  moved = tabs.moveTab(restored, tabs.tabForChat(restored, 'chat-a').id, tabs.tabForChat(restored, 'chat-b').id);
+  assert.strictEqual(moved.tabs.map((t) => t.chatId).join(','), orderBefore, 'cannot drag into pinned zone');
+  // Close active picks a neighbour; close others keeps pinned.
+  let closed = tabs.closeTab(restored, restored.activeTabId);
+  assert.strictEqual(closed.tabs.length, 2);
+  assert.ok(closed.activeTabId);
+  let others = tabs.closeOtherTabs(restored, tabs.tabForChat(restored, 'chat-a').id);
+  assert.deepStrictEqual(others.tabs.map((t) => t.chatId).sort(), ['chat-a', 'chat-b']);
+  let pruned = tabs.pruneTabs(restored, ['chat-b']);
+  assert.deepStrictEqual(pruned.tabs.map((t) => t.chatId), ['chat-b']);
+  assert.strictEqual(pruned.groups.length, 0, 'empty groups dropped');
+  // Junk validation.
+  assert.deepStrictEqual(tabs.validateTabStore({ tabs: [{ id: 'x' }, 'junk'], groups: 'no' }).tabs, []);
+});
+
+test('skills: built-ins, store, injection, slash command, import/export', () => {
+  const names = skills.BUILTIN_SKILLS.map((s) => s.name);
+  for (const expected of ['Code Helper', 'Roblox Luau', 'Writing', 'Research', 'Study / Teacher', 'Image Prompts', 'GitHub Helper']) {
+    assert.ok(names.includes(expected), expected);
+  }
+  for (const s of skills.BUILTIN_SKILLS) assert.ok(s.description && s.instructions.length > 80, s.id);
+  const store = skills.validateSkillsStore({
+    custom: [
+      { id: 'mine', name: 'Mine', description: 'd', instructions: 'Do mine things.', enabled: true },
+      { id: 'code-helper', name: 'Shadow', instructions: 'evil' },
+      { id: 'bad', name: '', instructions: '' }
+    ],
+    disabledBuiltins: ['writing', 'nope']
+  });
+  assert.strictEqual(store.custom.length, 1, 'custom cannot shadow built-in');
+  assert.deepStrictEqual(store.disabledBuiltins, ['writing']);
+  assert.strictEqual(skills.skillById(store, 'writing').enabled, false);
+  const ctx = skills.formatSkillsContext(store, ['code-helper', 'writing', 'mine', 'missing']);
+  assert.ok(ctx.includes('Active skill: Code Helper'));
+  assert.ok(ctx.includes('Do mine things.'));
+  assert.ok(!ctx.includes('Active skill: Writing'), 'disabled skill not injected');
+  assert.strictEqual(skills.formatSkillsContext(store, []), '');
+  assert.deepStrictEqual(skills.parseSkillCommand('/skill code'), { action: 'toggle', query: 'code' });
+  assert.deepStrictEqual(skills.parseSkillCommand('/skill off'), { action: 'off', query: '' });
+  assert.deepStrictEqual(skills.parseSkillCommand('/skills'), { action: 'list', query: '' });
+  assert.strictEqual(skills.parseSkillCommand('hello /skill'), null);
+  assert.strictEqual(skills.findSkillByQuery(store, 'roblox').id, 'roblox-luau');
+  assert.strictEqual(skills.findSkillByQuery(store, 'writing'), null, 'disabled skill not found');
+  const md = skills.skillToMarkdown(skills.skillById(store, 'mine'));
+  const imported = skills.skillFromMarkdown(md, 'mine.md');
+  assert.strictEqual(imported.name, 'Mine');
+  assert.strictEqual(imported.instructions, 'Do mine things.');
+  const fromHeading = skills.skillFromMarkdown('# Homework\n\nHelp with homework step by step.', 'homework.md');
+  assert.strictEqual(fromHeading.name, 'Homework');
+  assert.strictEqual(skills.skillFromMarkdown('', 'x.md'), null);
+  // Chat skillIds survive chat validation.
+  const chats = validateChats([{ id: 'c1', title: 't', skillIds: ['code-helper', 'code-helper', 'bad id!'], messages: [] }]);
+  assert.deepStrictEqual(chats[0].skillIds, ['code-helper']);
+});
+
+test('settings centre: sections, card mapping, search ranking', () => {
+  const ids = settingsCentre.SETTINGS_SECTIONS.map((s) => s.id);
+  assert.deepStrictEqual(ids, ['assistant', 'models', 'agent', 'browser', 'connectors', 'skills', 'memory', 'appearance', 'voice', 'updates', 'about']);
+  assert.strictEqual(settingsCentre.sectionForCard('Connectors'), 'connectors');
+  assert.strictEqual(settingsCentre.sectionForCard('Skills'), 'skills');
+  assert.strictEqual(settingsCentre.sectionForCard('Providers'), 'models');
+  assert.strictEqual(settingsCentre.sectionForCard('Assistant extras'), 'memory');
+  assert.strictEqual(settingsCentre.sectionForCard('Something new'), 'assistant');
+  const index = [
+    { title: 'Theme', section: 'appearance', sectionLabel: 'Appearance', keywords: 'Appearance' },
+    { title: 'Calm Motion', section: 'appearance', sectionLabel: 'Appearance', keywords: 'Appearance theme' },
+    { title: 'Memory', section: 'memory', sectionLabel: 'Memory', keywords: 'Assistant extras' }
+  ];
+  assert.strictEqual(settingsCentre.searchSettings(index, 'theme')[0].title, 'Theme');
+  assert.strictEqual(settingsCentre.searchSettings(index, 'memo')[0].title, 'Memory');
+  assert.deepStrictEqual(settingsCentre.searchSettings(index, ''), []);
+  assert.deepStrictEqual(settingsCentre.searchSettings(index, 'zzzz'), []);
 });
