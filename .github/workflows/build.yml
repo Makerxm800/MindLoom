@@ -1,0 +1,95 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+
+  build:
+    name: Build (${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            args: --win
+          - os: macos-latest
+            args: --mac
+          - os: ubuntu-latest
+            args: --linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-audit --no-fund
+      - name: Build installers
+        run: npx electron-builder ${{ matrix.args }} --publish never
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mindloom-${{ matrix.os }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.zip
+            dist/*.AppImage
+            dist/*.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List release files
+        run: ls -la artifacts
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/*.exe
+            artifacts/*.dmg
+            artifacts/*.zip
+            artifacts/*.AppImage
+            artifacts/*.deb
+          body: |
+            **MindLoom — free local AI on your computer. Free forever. No API key. No account.**
+
+            One AI that chats, thinks deeply, understands images and can search the web free. Internet is only needed for the first model download and optional web search — after that it works offline.
+
+            **Which download do I need?**
+            - **Windows:** `MindLoom-*-x64-setup.exe` (installer) or `MindLoom-*-x64-portable.exe` (no install, data travels beside the exe)
+            - **Mac:** `MindLoom-*-arm64-mac.dmg` (Apple Silicon M1/M2/M3/M4) or `MindLoom-*-x64-mac.dmg` (Intel). Zip versions are there too.
+            - **Linux:** `MindLoom-*-x64.AppImage` (any distro) or `MindLoom-*-x64.deb` (Debian/Ubuntu)
+
+            **First run:** install the free [Ollama](https://ollama.com/download) app once, open MindLoom, and click "Download my free AI" (one-time 3.3 GB, about 8 GB RAM). Then chat offline, free.
