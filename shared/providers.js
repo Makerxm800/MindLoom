@@ -9,6 +9,8 @@
   const PROVIDERS = [
     { id: 'ollama', name: 'Ollama (default AI)', type: 'free-local', baseUrl: 'http://localhost:11434/v1', defaultModel: 'qwen3-vl:4b', keyUrl: '', needsKey: false, native: true,
       blurb: 'The MindLoom default. One free AI on your computer — no key, no account, works offline.' },
+    { id: 'builtin', name: 'MindLoom Built-in', type: 'free-local', baseUrl: '', defaultModel: '', keyUrl: '', needsKey: false, builtin: true,
+      blurb: 'Free models that run inside MindLoom itself (WebGPU) — no Ollama, no key, no account. Download them on the Models page.' },
     { id: 'lmstudio', name: 'LM Studio', type: 'free-local', baseUrl: 'http://localhost:1234/v1', defaultModel: '', keyUrl: 'https://lmstudio.ai', needsKey: false,
       blurb: 'Free local models in LM Studio. Start its local server, then use the model name you loaded. LM Link users: point the base URL at your linked machine.' },
     { id: 'jan', name: 'Jan', type: 'free-local', baseUrl: 'http://localhost:1337/v1', defaultModel: '', keyUrl: 'https://jan.ai', needsKey: false,

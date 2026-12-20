@@ -18,7 +18,9 @@
   ];
   const TOKEN_CONNECTORS = [
     {
-      id: 'github', name: 'GitHub', icon: 'code', readOnly: true,
+      id: 'github', name: 'GitHub', icon: 'code', readOnly: true, category: 'developer',
+      purpose: 'List your repos, read files, issues and pull requests. Read-only.',
+      permissions: ['Read your repositories, files, issues and pull requests (MindLoom never writes to GitHub)'],
       blurb: 'Read-only: list your repos, read repo files, list issues and pull requests, search code. MindLoom never writes to GitHub.',
       tokenLabel: 'Personal access token',
       tokenUrl: 'https://github.com/settings/tokens',
@@ -32,7 +34,9 @@
       ]
     },
     {
-      id: 'notion', name: 'Notion', icon: 'file', readOnly: true,
+      id: 'notion', name: 'Notion', icon: 'file', readOnly: true, category: 'productivity',
+      purpose: 'Search and read pages shared with your Notion integration. Read-only.',
+      permissions: ['Search and read pages you share with the integration (MindLoom never edits Notion)'],
       blurb: 'Read-only: search pages shared with your Notion integration and read page text. MindLoom never edits Notion.',
       tokenLabel: 'Internal integration token',
       tokenUrl: 'https://www.notion.so/my-integrations',
@@ -43,7 +47,9 @@
       ]
     },
     {
-      id: 'slack', name: 'Slack', icon: 'spark', readOnly: false,
+      id: 'slack', name: 'Slack', icon: 'spark', readOnly: false, category: 'chat',
+      purpose: 'Read channels and messages; send only with your confirmation.',
+      permissions: ['List channels and read recent messages', 'Send messages — MindLoom asks you to confirm first, every time'],
       blurb: 'List channels and read recent messages. Sending a message is possible only with your confirmation in MindLoom, every time.',
       tokenLabel: 'Bot or user token (xoxb-/xoxp-)',
       tokenUrl: 'https://api.slack.com/apps',
@@ -52,6 +58,21 @@
         { name: 'slack_list_channels', description: 'List Slack channels the token can see.', parameters: { type: 'object', properties: {} } },
         { name: 'slack_read_messages', description: 'Read recent messages in a Slack channel by channel id.', parameters: { type: 'object', properties: { channel: { type: 'string', description: 'Channel id from slack_list_channels' } }, required: ['channel'] } },
         { name: 'slack_send_message', description: 'Send a message to a Slack channel. The user confirms the exact message first, every time.', parameters: { type: 'object', properties: { channel: { type: 'string', description: 'Channel id' }, text: { type: 'string', description: 'Message text' } }, required: ['channel', 'text'] } }
+      ]
+    },
+    {
+      id: 'discord', name: 'Discord', icon: 'game', readOnly: false, category: 'chat',
+      purpose: 'Read channels in servers your bot is in; send only with your confirmation.',
+      blurb: 'Use a Discord bot token. The bot must be invited to your server with Read Messages / Send Messages permission. Sending asks you to confirm the exact message every time.',
+      tokenLabel: 'Bot token',
+      tokenUrl: 'https://discord.com/developers/applications',
+      defaultBaseUrl: 'https://discord.com/api/v10',
+      permissions: ['See servers and channels the bot is in', 'Read recent messages in those channels', 'Send messages as the bot — MindLoom asks you to confirm first, every time'],
+      tools: [
+        { name: 'discord_list_servers', description: 'List Discord servers (guilds) the bot is in.', parameters: { type: 'object', properties: {} } },
+        { name: 'discord_list_channels', description: 'List text channels in a Discord server by server id.', parameters: { type: 'object', properties: { guildId: { type: 'string', description: 'Server id from discord_list_servers' } }, required: ['guildId'] } },
+        { name: 'discord_read_messages', description: 'Read recent messages in a Discord channel by channel id.', parameters: { type: 'object', properties: { channelId: { type: 'string', description: 'Channel id from discord_list_channels' } }, required: ['channelId'] } },
+        { name: 'discord_send_message', description: 'Send a message to a Discord channel as the bot. The user confirms the exact message first, every time.', parameters: { type: 'object', properties: { channelId: { type: 'string', description: 'Channel id' }, text: { type: 'string', description: 'Message text' } }, required: ['channelId', 'text'] } }
       ]
     }
   ];
@@ -83,7 +104,8 @@
         enabled: cfg.enabled === true,
         token: typeof cfg.token === 'string' ? cfg.token.slice(0, 1000) : '',
         baseUrl: typeof cfg.baseUrl === 'string' && /^https?:\/\/[^\s]+$/.test(cfg.baseUrl.trim())
-          ? cfg.baseUrl.trim().replace(/\/+$/, '') : ''
+          ? cfg.baseUrl.trim().replace(/\/+$/, '') : '',
+        account: typeof cfg.account === 'string' ? cfg.account.slice(0, 200) : ''
       };
     }
     return out;
@@ -167,8 +189,109 @@
       display: 'npx -y @modelcontextprotocol/server-filesystem ' + f,
       note: 'Uses the official MCP filesystem server; npx downloads it on first run (internet needed once, Node.js required).' };
   }
+
+  // ---- Connectors centre registry ----
+  const CONNECTOR_CATEGORIES = [
+    { id: 'builtin', label: 'Built-in' },
+    { id: 'google', label: 'Google' },
+    { id: 'productivity', label: 'Productivity' },
+    { id: 'developer', label: 'Developer' },
+    { id: 'chat', label: 'Chat' },
+    { id: 'games', label: 'Games' },
+    { id: 'custom', label: 'Custom MCP' }
+  ];
+  function firstSentence(text) {
+    const t = String(text || '').trim();
+    const m = t.match(/^[^.!?]+[.!?]/);
+    return m ? m[0] : t.slice(0, 120);
+  }
+  // Build centre cards from current state. googleServices comes from
+  // shared/google.js so this module stays dependency-free.
+  function connectorRegistry(state) {
+    const st = state || {};
+    const settings = st.settings || {};
+    const store = st.connectorStore || {};
+    const googleStore = st.googleStore || {};
+    const mcpServers = Array.isArray(st.mcpServers) ? st.mcpServers : [];
+    const entries = [];
+    for (const conn of BUILTIN_CONNECTORS) {
+      const on = settings[conn.setting] !== false && !!settings[conn.setting];
+      entries.push({
+        id: 'builtin-' + conn.id, refId: conn.id, kind: 'builtin', category: 'builtin',
+        name: conn.name, icon: conn.icon, purpose: firstSentence(conn.blurb),
+        status: on ? 'on' : 'off', statusLabel: on ? 'Built-in · On' : 'Built-in · Off',
+        enabled: on, account: '', tools: [], readOnly: false
+      });
+    }
+    for (const svc of st.googleServices || []) {
+      const cfg = googleStore[svc.id] || {};
+      const connected = !!(cfg.refreshToken && cfg.clientId);
+      entries.push({
+        id: 'google-' + svc.id, refId: svc.id, kind: 'google', category: 'google',
+        name: svc.name, icon: svc.icon, purpose: svc.purpose,
+        status: connected ? 'connected' : 'not-connected',
+        statusLabel: connected ? 'Connected' : 'Not connected',
+        enabled: connected && cfg.enabled !== false, account: cfg.account || '',
+        tools: svc.tools.map((t) => t.name), readOnly: svc.id === 'drive'
+      });
+    }
+    for (const conn of TOKEN_CONNECTORS) {
+      const cfg = store[conn.id] || {};
+      const connected = !!cfg.token;
+      entries.push({
+        id: 'token-' + conn.id, refId: conn.id, kind: 'token', category: conn.category || 'productivity',
+        name: conn.name, icon: conn.icon, purpose: conn.purpose || firstSentence(conn.blurb),
+        status: connected ? 'connected' : 'not-connected',
+        statusLabel: connected ? 'Connected' : 'Not connected',
+        enabled: connected && !!cfg.enabled, account: cfg.account || '',
+        tools: conn.tools.map((t) => t.name), readOnly: !!conn.readOnly
+      });
+    }
+    const roblox = mcpServers.find((s) => s.preset === 'roblox-studio');
+    entries.push({
+      id: 'preset-roblox-studio', refId: 'roblox-studio', kind: 'mcp-preset', category: 'games',
+      name: 'Roblox Studio', icon: 'game',
+      purpose: 'Work in Roblox Studio through its built-in MCP server.',
+      status: roblox ? 'connected' : 'not-connected',
+      statusLabel: roblox ? 'Added' : 'Not connected',
+      enabled: !!(roblox && roblox.enabled), account: '', tools: [], readOnly: false
+    });
+    const fsMcp = mcpServers.find((s) => s.preset === 'mcp-filesystem');
+    entries.push({
+      id: 'preset-mcp-filesystem', refId: 'mcp-filesystem', kind: 'mcp-preset', category: 'developer',
+      name: 'Filesystem (MCP)', icon: 'folder',
+      purpose: 'Official MCP filesystem server for one folder you pick.',
+      status: fsMcp ? 'connected' : 'not-connected',
+      statusLabel: fsMcp ? 'Added' : 'Not connected',
+      enabled: !!(fsMcp && fsMcp.enabled), account: '', tools: [], readOnly: false
+    });
+    for (const server of mcpServers.filter((s) => !s.preset)) {
+      entries.push({
+        id: 'mcp-' + server.id, refId: server.id, kind: 'custom-mcp', category: 'custom',
+        name: server.name, icon: 'plug',
+        purpose: server.type === 'http' ? server.url : [server.command, ...(server.args || [])].join(' '),
+        status: 'connected', statusLabel: server.enabled ? 'Added · On' : 'Added · Off',
+        enabled: !!server.enabled, account: '', tools: [], readOnly: false
+      });
+    }
+    entries.push({
+      id: 'add-custom-mcp', refId: '', kind: 'add-custom', category: 'custom',
+      name: 'Add custom MCP server', icon: 'plus',
+      purpose: 'Connect any Model Context Protocol server (stdio command or HTTP URL).',
+      status: 'not-connected', statusLabel: 'Custom', enabled: false, account: '', tools: [], readOnly: false
+    });
+    return entries;
+  }
+  function filterConnectors(entries, query, category) {
+    const q = String(query || '').trim().toLowerCase();
+    return (entries || []).filter((e) => {
+      if (category && category !== 'all' && e.category !== category) return false;
+      if (!q) return true;
+      return (e.name + ' ' + e.purpose + ' ' + e.category).toLowerCase().includes(q);
+    });
+  }
   return {
-    BUILTIN_CONNECTORS, ROBLOX_PRESET, expandWindowsEnv, robloxPresetCommand, filesystemPresetCommand, TOKEN_CONNECTORS, tokenConnectorById, connectorToolDefinitions,
+    BUILTIN_CONNECTORS, CONNECTOR_CATEGORIES, connectorRegistry, filterConnectors, ROBLOX_PRESET, expandWindowsEnv, robloxPresetCommand, filesystemPresetCommand, TOKEN_CONNECTORS, tokenConnectorById, connectorToolDefinitions,
     isConnectorTool, connectorForTool, validateConnectorStore, validateMcpServers,
     mcpToolNeedsConfirm, mcpToolName, parseMcpToolName
   };

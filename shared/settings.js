@@ -157,6 +157,8 @@
         artifacts: Array.isArray(c.artifacts) ? c.artifacts.slice(0, 100) : [],
         title: typeof c.title === 'string' && c.title.trim() ? c.title.slice(0, 120) : 'New chat',
         pinned: c.pinned === true,
+        skillIds: Array.isArray(c.skillIds)
+          ? [...new Set(c.skillIds.filter((x) => typeof x === 'string' && /^[a-z0-9_-]+$/i.test(x)))].slice(0, 8) : [],
         createdAt: Number(c.createdAt) || Date.now(),
         updatedAt: Number(c.updatedAt) || Date.now(),
         messages
