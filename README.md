@@ -71,12 +71,12 @@ Download with progress, cancel, delete, use, or make one your default AI. Switch
 - **Free image creation** — describe it, get an image (free online Pollinations service, labelled as online)
 - **Voice** — read answers aloud; dictate where your system supports it
 - **Saved prompts** — built-in starters plus your own, one tap to insert
-- **Settings centre** — everything in one place with a left menu and search: Assistant, Models & Providers, Agent, Browser, Connectors, Skills, Memory, Appearance, Voice, Updates, About
+- **Settings popup** — tap the tiny round gear button at the bottom of the sidebar and settings pop up over the app (no settings tab): left menu and search inside the popup — Assistant, Models & Providers, Agent, Browser, Connectors, Skills, Memory, Appearance, Voice, Updates, About. Close with the ✕, Esc, or clicking outside
 - **Software updates** — Settings → Updates → **Check for updates**. MindLoom opens the download page; it never installs anything by itself
 
 ![Chat with tabs and deep thinking](docs/screenshots/chat.png)
 ![Built-in models — no Ollama needed](docs/screenshots/models.png)
-![Settings centre](docs/screenshots/settings.png)
+![Settings popup](docs/screenshots/settings.png)
 ![Skills](docs/screenshots/skills.png)
 
 ## Agent mode
