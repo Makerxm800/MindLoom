@@ -173,6 +173,47 @@ function createConnectorClient(fetchFn) {
     return { ok: false, error: 'Unknown Slack tool.' };
   }
 
+
+  async function discord(cfg, name, args) {
+    const base = (cfg.baseUrl || 'https://discord.com/api/v10').replace(/\/+$/, '');
+    const headers = { Authorization: 'Bot ' + cfg.token, 'Content-Type': 'application/json' };
+    const idOk = (v) => /^\d{5,25}$/.test(String(v || ''));
+    if (name === 'discord_list_servers') {
+      const r = await callJson(base + '/users/@me/guilds', { headers });
+      if (!r.ok) return { ok: false, error: httpError('Discord', r) };
+      return { ok: true, result: { servers: (Array.isArray(r.data) ? r.data : []).map((g) => ({ id: g.id, name: g.name })) } };
+    }
+    if (name === 'discord_list_channels') {
+      if (!idOk(args.guildId)) return { ok: false, error: 'discord_list_channels needs a server id from discord_list_servers.' };
+      const r = await callJson(base + '/guilds/' + args.guildId + '/channels', { headers });
+      if (!r.ok) return { ok: false, error: httpError('Discord', r) };
+      const channels = (Array.isArray(r.data) ? r.data : [])
+        .filter((c) => c.type === 0 || c.type === 5)
+        .map((c) => ({ id: c.id, name: c.name, topic: c.topic || '' }));
+      return { ok: true, result: { channels } };
+    }
+    if (name === 'discord_read_messages') {
+      if (!idOk(args.channelId)) return { ok: false, error: 'discord_read_messages needs a channel id from discord_list_channels.' };
+      const r = await callJson(base + '/channels/' + args.channelId + '/messages?limit=30', { headers });
+      if (!r.ok) return { ok: false, error: httpError('Discord', r) + ' The bot needs View Channel + Read Message History permission there.' };
+      const messages = (Array.isArray(r.data) ? r.data : []).slice().reverse().map((m) => ({
+        author: (m.author && (m.author.global_name || m.author.username)) || '',
+        text: trimText(m.content, 2000), ts: m.timestamp
+      }));
+      return { ok: true, result: { channelId: args.channelId, messages } };
+    }
+    if (name === 'discord_send_message') {
+      if (!idOk(args.channelId)) return { ok: false, error: 'discord_send_message needs a channel id from discord_list_channels.' };
+      const r = await callJson(base + '/channels/' + args.channelId + '/messages', {
+        method: 'POST', headers,
+        body: JSON.stringify({ content: String(args.text || '').slice(0, 2000) })
+      });
+      if (!r.ok) return { ok: false, error: httpError('Discord', r) };
+      return { ok: true, result: { sent: true, channelId: args.channelId, id: r.data && r.data.id } };
+    }
+    return { ok: false, error: 'Unknown Discord tool.' };
+  }
+
   async function testConnector(id, cfg) {
     if (!cfg || !cfg.token) return { ok: false, error: 'Paste a token first.' };
     try {
@@ -182,13 +223,13 @@ function createConnectorClient(fetchFn) {
           headers: { Authorization: 'Bearer ' + cfg.token, Accept: 'application/vnd.github+json', 'User-Agent': 'MindLoom' }
         });
         if (!r.ok) return { ok: false, error: httpError('GitHub', r) };
-        return { ok: true, message: 'Connected to GitHub as ' + ((r.data && r.data.login) || 'your account') + ' (read-only tools).' };
+        return { ok: true, account: (r.data && r.data.login) || '', message: 'Connected to GitHub as ' + ((r.data && r.data.login) || 'your account') + ' (read-only tools).' };
       }
       if (id === 'notion') {
         const base = (cfg.baseUrl || 'https://api.notion.com/v1').replace(/\/+$/, '');
         const r = await callJson(base + '/users/me', { headers: notionHeaders(cfg) });
         if (!r.ok) return { ok: false, error: httpError('Notion', r) };
-        return { ok: true, message: 'Connected to Notion as ' + ((r.data && r.data.name) || 'your integration') + ' (read-only tools).' };
+        return { ok: true, account: (r.data && r.data.name) || '', message: 'Connected to Notion as ' + ((r.data && r.data.name) || 'your integration') + ' (read-only tools).' };
       }
       if (id === 'slack') {
         const base = (cfg.baseUrl || 'https://slack.com/api').replace(/\/+$/, '');
@@ -200,7 +241,14 @@ function createConnectorClient(fetchFn) {
         if (!r.ok || (r.data && r.data.ok === false)) {
           return { ok: false, error: httpError('Slack', r) + (r.data && r.data.error ? ' (' + r.data.error + ')' : '') };
         }
-        return { ok: true, message: 'Connected to Slack workspace ' + ((r.data && r.data.team) || '') + ' as ' + ((r.data && r.data.user) || 'your token') + '.' };
+        return { ok: true, account: ((r.data && r.data.team) || '') + ((r.data && r.data.user) ? ' · ' + r.data.user : ''), message: 'Connected to Slack workspace ' + ((r.data && r.data.team) || '') + ' as ' + ((r.data && r.data.user) || 'your token') + '.' };
+      }
+      if (id === 'discord') {
+        const base = (cfg.baseUrl || 'https://discord.com/api/v10').replace(/\/+$/, '');
+        const r = await callJson(base + '/users/@me', { headers: { Authorization: 'Bot ' + cfg.token } });
+        if (!r.ok) return { ok: false, error: httpError('Discord', r) + ' Check it is a bot token and the bot is invited to your server.' };
+        const botName = (r.data && (r.data.global_name || r.data.username)) || 'your bot';
+        return { ok: true, account: botName, message: 'Connected to Discord as bot ' + botName + '.' };
       }
       return { ok: false, error: 'Unknown connector.' };
     } catch (err) {
@@ -214,6 +262,7 @@ function createConnectorClient(fetchFn) {
       if (id === 'github') return await github(cfg, name, args || {});
       if (id === 'notion') return await notion(cfg, name, args || {});
       if (id === 'slack') return await slack(cfg, name, args || {});
+      if (id === 'discord') return await discord(cfg, name, args || {});
       return { ok: false, error: 'Unknown connector.' };
     } catch (err) {
       return { ok: false, error: 'Connector request failed: ' + String(err && err.message || err) };

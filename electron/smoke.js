@@ -96,7 +96,7 @@ async function docsRun(win) {
         ]
       },
       {
-        id: 'c-game', projectId: 'p-game', artifacts: [], title: 'Help me script a coin pickup',
+        id: 'c-game', projectId: 'p-game', artifacts: [], skillIds: ['roblox-luau'], title: 'Help me script a coin pickup',
         pinned: false, createdAt: now, updatedAt: now + 1000,
         messages: [
           { role: 'user', content: 'Help me script a coin pickup in Roblox Studio', ts: now },
@@ -112,6 +112,16 @@ async function docsRun(win) {
     localStorage.setItem('waf.projects.v1', JSON.stringify(seed.projects));
     localStorage.setItem('waf.memories.v1', JSON.stringify(seed.memories));
     localStorage.setItem('waf.chats.v1', JSON.stringify(seed.chats));
+    localStorage.setItem('waf.tabs.v1', JSON.stringify({
+      tabs: [
+        { id: 'tab-game', chatId: 'c-game', pinned: true, groupId: '' },
+        { id: 'tab-artifact', chatId: 'c-artifact', pinned: false, groupId: 'g-ideas' },
+        { id: 'tab-sky', chatId: 'c-sky', pinned: false, groupId: 'g-ideas' }
+      ],
+      groups: [{ id: 'g-ideas', name: 'Ideas', color: 'teal', collapsed: false }],
+      activeTabId: 'tab-sky'
+    }));
+    localStorage.setItem('waf.skills.v1', JSON.stringify({ custom: [], disabledBuiltins: [] }));
     return 'seeded';
   })()`);
   wc.reload();
@@ -142,25 +152,42 @@ async function docsRun(win) {
   await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('web-search.png');
   await js("document.querySelector('#web-toggle').click(); 'ok'");
-  // Models / settings / providers / connectors
-  await js("window.__mindloom.showView('models'); 'ok'");
-  await waitFor("document.querySelectorAll('#catalog-models .model-card').length >= 10");
+  // Models (built-in section first) / settings centre / providers / connectors / skills
+  // Docs shot represents a WebGPU-capable machine (this xvfb box has no GPU
+  // adapter, which the app honestly reports in normal use).
+  await js(`(() => {
+    window.__MINDLOOM_BUILTIN_MOCK__ = { lib: {
+      hasModelInCache: async () => false,
+      deleteModelAllInfoInCache: async () => {},
+      CreateMLCEngine: async () => { throw new Error('docs mock'); }
+    } };
+    window.__mindloom.resetBuiltinProbe();
+    return 'ok';
+  })()`);
+  await js("window.__mindloom.showView('models'); document.querySelector('#view-models .page-body').scrollTop = 0; 'ok'");
+  await waitFor("document.querySelectorAll('#builtin-models .model-card').length >= 8");
+  await sleep(700);
+  await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('models.png');
-  await js("window.__mindloom.showView('settings'); document.querySelector('#settings-body').scrollTop = 0; 'ok'");
-  await sleep(500);
+  await js("window.__mindloom.openSettingsSection('assistant'); 'ok'");
+  await sleep(600);
+  await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('settings.png');
+  await js("window.__mindloom.openSettingsSection('models'); 'ok'");
+  await sleep(500);
   await js(`(() => {
     const heads = [...document.querySelectorAll('#settings-body h3')];
     const h = heads.find(e => e.textContent === 'Providers');
     if (h) h.scrollIntoView();
   })()`);
   await shot('providers.png');
-  await js(`(() => {
-    const heads = [...document.querySelectorAll('#settings-body h3')];
-    const h = heads.find(e => e.textContent === 'Connectors');
-    if (h) h.scrollIntoView();
-  })()`);
+  await js("window.__mindloom.openSettingsSection('connectors'); 'ok'");
+  await sleep(600);
+  await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('connectors.png');
+  await js("window.__mindloom.openSettingsSection('skills'); 'ok'");
+  await sleep(600);
+  await shot('skills.png');
   console.log('DOCS_SHOTS_DONE');
   app.exit(0);
 }
@@ -273,15 +300,15 @@ async function run(win) {
   await js("window.__mindloom.setProvider('ollama')");
   const backToOllama = await js("window.__mindloom.state().settings.activeProvider");
   check('back to default free local AI', backToOllama === 'ollama', backToOllama);
-  await js("window.__mindloom.showView('settings')");
-  await waitFor('providers section rendered', "document.querySelectorAll('.provider-box').length >= 14");
+  await js("window.__mindloom.openSettingsSection('models')");
+  await waitFor('providers section rendered', "document.querySelectorAll('.provider-box').length >= 15");
   const provCount = await js("document.querySelectorAll('.provider-box').length");
-  check('providers listed in settings', provCount >= 14, provCount + ' providers');
+  check('providers listed in settings (incl. MindLoom Built-in)', provCount >= 15, provCount + ' providers');
   await js("document.querySelector('#toast-root').innerHTML=''; document.querySelector('.provider-box').scrollIntoView()");
   await shot('07-providers.png');
 
   // Settings persist across reload
-  await js("window.__mindloom.showView('settings')");
+  await js("window.__mindloom.openSettingsSection('assistant')");
   await waitFor('settings rendered', "!!document.querySelector('#set-name')");
   await js("document.querySelector('#toast-root').innerHTML=''; document.querySelector('#settings-body').scrollTop=0");
   await shot('06-settings.png');
@@ -455,24 +482,200 @@ async function run(win) {
   const savedFiles = saveDir && fs.existsSync(saveDir) ? fs.readdirSync(saveDir) : [];
   check('artifact save-to-file', savedFiles.length > 0, savedFiles.join(','));
 
-  // Connectors settings render (builtins, token, Roblox preset, custom MCP)
+  // Settings centre: left nav, sections, search
   await js("window.__mindloom.showView('settings')");
-  await waitFor('connectors rendered', "document.querySelector('#settings-body').textContent.includes('Roblox Studio')", 15000);
+  await waitFor('settings centre nav', "document.querySelectorAll('.settings-nav-btn').length === 11");
+  check('settings centre has 11 sections', true);
+  await js(`(() => {
+    const input = document.querySelector('.settings-search input');
+    input.value = 'theme';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('settings search results', "document.querySelectorAll('.settings-result').length > 0");
+  check('settings search finds Theme', true);
+  await js("document.querySelector('.settings-result').click(); 'ok'");
+  await sleep(400);
+  const appearanceVisible = await js("!document.querySelector('.settings-pane[data-section=\"appearance\"]').hidden");
+  check('settings search jumps to Appearance', appearanceVisible);
+  await shot('12-settings-centre.png');
+
+  // Connectors centre: cards, categories, search, connect modal (Google + Roblox)
+  await js("window.__mindloom.openSettingsSection('connectors')");
+  await waitFor('connectors centre cards', "document.querySelectorAll('.connector-card').length >= 14");
+  const connCount = await js("document.querySelectorAll('.connector-card').length");
+  check('connectors centre cards rendered', connCount >= 14, connCount + ' cards');
+  const connText = await js("document.querySelector('.connectors-grid').textContent");
+  check('connectors: google + discord + roblox + custom mcp present',
+    /Gmail/.test(connText) && /Google Drive/.test(connText) && /Google Calendar/.test(connText) &&
+    /Discord/.test(connText) && /Roblox Studio/.test(connText) && /Add custom MCP server/.test(connText));
+  await js(`(() => {
+    const input = document.querySelector('[data-conn-search]');
+    input.value = 'gmail';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(300);
+  const filtered = await js("[...document.querySelectorAll('.connector-card-name')].map(e => e.textContent).join(',')");
+  check('connectors search filters to Gmail', filtered === 'Gmail', filtered);
+  await js("document.querySelector('.connector-card .primary-btn, .connector-card .ghost-btn').click(); 'ok'");
+  await waitFor('gmail connect modal', "!!document.querySelector('[data-connector-detail] [data-client-id]')");
+  const gmailModal = await js("document.querySelector('[data-connector-detail]').textContent");
+  check('gmail modal: setup steps + permissions + tools, never fake-connected',
+    /Google Cloud/.test(gmailModal) && /Permissions/.test(gmailModal) && /gmail_search/.test(gmailModal) &&
+    /Not connected/.test(gmailModal));
+  await shot('13-connectors-centre.png');
+  await js("document.querySelector('[data-connector-detail] [data-close]').click(); 'ok'");
+  await js(`(() => {
+    const input = document.querySelector('[data-conn-search]');
+    input.value = '';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(300);
+  await js("window.__mindloom.openConnector('preset-roblox-studio'); 'ok'");
+  await waitFor('roblox detail modal', "!!document.querySelector('[data-connector-detail]')");
+  await sleep(600);
+  const robloxText = await js("document.querySelector('[data-connector-detail]').textContent");
+  check('roblox preset honest on linux', process.platform !== 'linux' || /does not run on Linux/.test(robloxText));
+  await js("document.querySelector('[data-connector-detail] [data-close]').click(); 'ok'");
   const settingsText = await js("document.querySelector('#settings-body').textContent");
-  check('connectors: builtins + token + roblox + custom mcp',
-    /Filesystem/.test(settingsText) && /GitHub/.test(settingsText) && /Roblox Studio/.test(settingsText) &&
-    /Custom MCP servers/.test(settingsText) && /Google Drive/.test(settingsText));
-  check('roblox preset honest on linux', process.platform !== 'linux' || /does not run on Linux/.test(settingsText));
   check('memory + agent + browser settings present',
     /Saved memories/.test(settingsText) && /Agent mode/.test(settingsText) && /Built-in browser/.test(settingsText) &&
     /Confirmations for writes and commands are always on/.test(settingsText));
+
+  // Skills: settings cards, /skill slash, injection, active chip
+  await js("window.__mindloom.openSettingsSection('skills')");
+  await waitFor('skills cards', "document.querySelectorAll('.skill-card').length >= 7");
+  const skillNames = await js("[...document.querySelectorAll('.skill-card b')].map(e => e.textContent).join(',')");
+  check('built-in skills listed', /Code Helper/.test(skillNames) && /Roblox Luau/.test(skillNames) && /GitHub Helper/.test(skillNames), skillNames);
+  await shot('14-skills.png');
+  await js("window.__mindloom.showView('chat')");
+  await js(newChatJs);
+  await js("window.__mindloom.send('/skill code'); 'sent'");
+  await waitFor('active skill chip', "document.querySelector('#active-skills').textContent.includes('Code Helper')");
+  check('/skill turns on Code Helper for this chat', true);
+  await js("window.__mindloom.send('SKILL_TEST write a hello function'); 'sent'");
+  await waitFor('skill chat answer', lastAssistantIncludes('favourite colour is teal'), 30000);
+  check('chat answered with skill active (injection checked by mock server)', true);
+  await js("window.__mindloom.send('/skill off'); 'sent'");
+  await sleep(300);
+  const skillsOff = await js("window.__mindloom.skills().active.length");
+  check('/skill off clears active skills', skillsOff === 0);
+
+  // Chat tabs: open/switch/pin/group/collapse/close
+  await js(newChatJs);
+  await js(newChatJs);
+  await sleep(300);
+  const tabCount1 = await js("document.querySelectorAll('.chat-tab').length");
+  check('chat tabs rendered across the top', tabCount1 >= 3, tabCount1 + ' tabs');
+  await shot('15-chat-tabs.png');
+  // Pin the second tab via its context menu
   await js(`(() => {
-    document.querySelector('#toast-root').innerHTML = '';
-    const heads = [...document.querySelectorAll('#settings-body h3')];
-    const h = heads.find(e => e.textContent === 'Connectors');
-    if (h) h.scrollIntoView();
+    const tab = document.querySelectorAll('.chat-tab')[1];
+    tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 300, clientY: 60 }));
   })()`);
-  await shot('12-connectors.png');
+  await sleep(300);
+  await js("[...document.querySelectorAll('#context-menu button')].find(b => b.textContent.includes('Pin tab')).click(); 'ok'");
+  await sleep(300);
+  const pinnedCount = await js("document.querySelectorAll('.chat-tab.pinned').length");
+  check('tab pinned (compact)', pinnedCount >= 1, pinnedCount + ' pinned');
+  // Group the active tab
+  await js(`(() => {
+    const tab = document.querySelector('.chat-tab.active');
+    tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 400, clientY: 60 }));
+  })()`);
+  await sleep(300);
+  await js("[...document.querySelectorAll('#context-menu button')].find(b => b.textContent.includes('New tab group')).click(); 'ok'");
+  await waitFor('group name modal', "!!document.querySelector('.modal input')");
+  await js(`(() => {
+    const input = document.querySelector('.modal input');
+    input.value = 'Smoke Group';
+    document.querySelector('.modal [data-ok]').click();
+  })()`);
+  await sleep(400);
+  const groupChip = await js("(document.querySelector('.tab-group-chip') || {}).textContent || ''");
+  check('tab group chip shown', /Smoke Group/.test(groupChip), groupChip.trim());
+  await js("document.querySelector('.tab-group-chip').click(); 'ok'");
+  await sleep(300);
+  const collapsed = await js("document.querySelector('.tab-group-chip').classList.contains('collapsed')");
+  check('tab group collapses', collapsed);
+  await js("document.querySelector('.tab-group-chip').click(); 'ok'");
+  await sleep(200);
+  // Close a non-active, non-pinned tab
+  const tabsBeforeClose = await js("window.__mindloom.tabs().tabs.length");
+  await js(`(() => {
+    const tab = [...document.querySelectorAll('.chat-tab:not(.active):not(.pinned)')][0];
+    if (tab) tab.querySelector('.chat-tab-close').click();
+  })()`);
+  await sleep(300);
+  const tabsAfterClose = await js("window.__mindloom.tabs().tabs.length");
+  check('tab closes without deleting chat', tabsAfterClose === tabsBeforeClose - 1, tabsBeforeClose + ' -> ' + tabsAfterClose);
+
+  // Built-in models: catalog renders; mock engine download + chat (real
+  // WebGPU download is too heavy for smoke — honest gap, unit-tested logic)
+  await js(`(() => {
+    const cache = new Set();
+    window.__MINDLOOM_BUILTIN_MOCK__ = {
+      lib: {
+        hasModelInCache: async (id) => cache.has(id),
+        deleteModelAllInfoInCache: async (id) => { cache.delete(id); },
+        CreateMLCEngine: async (modelId, opts) => {
+          for (const p of [0.25, 0.6, 0.95, 1]) {
+            opts.initProgressCallback({ progress: p, text: p < 1 ? 'Fetching param cache' : 'Loading GPU shader modules' });
+            await new Promise(r => setTimeout(r, 60));
+          }
+          cache.add(modelId);
+          return {
+            setInitProgressCallback: () => {},
+            reload: async () => {},
+            unload: async () => {},
+            interruptGenerate: () => {},
+            chat: { completions: { create: async () => (async function* () {
+              yield { choices: [{ delta: { content: '<think>Built-in thinking.</think>' } }] };
+              yield { choices: [{ delta: { content: 'Hello from the **built-in model** — no Ollama needed.' } }] };
+              yield { choices: [{ delta: {} }], usage: { completion_tokens: 12 } };
+            })() } }
+          };
+        }
+      }
+    };
+    window.__mindloom.resetBuiltinProbe();
+    return 'mock ready';
+  })()`);
+  await js("window.__mindloom.showView('models')");
+  await waitFor('built-in catalog rendered', "document.querySelectorAll('#builtin-models .model-card').length >= 8");
+  const builtinCount = await js("document.querySelectorAll('#builtin-models .model-card').length");
+  check('built-in catalog renders (no Ollama needed section)', builtinCount >= 8, builtinCount + ' models');
+  const builtinText = await js("document.querySelector('#builtin-models').textContent");
+  check('built-in honest capability notes', /cannot see images|No image understanding/.test(builtinText) && /Hermes/.test(builtinText));
+  await shot('16-builtin-models.png');
+  await js(`(() => {
+    const card = document.querySelector('[data-builtin-model="Qwen3-4B-q4f16_1-MLC"]');
+    [...card.querySelectorAll('button')].find(b => b.textContent.includes('Download')).click();
+  })()`);
+  await waitFor('built-in download completes (mock)', "document.querySelector('[data-builtin-model=\"Qwen3-4B-q4f16_1-MLC\"]').textContent.includes('Downloaded')", 20000);
+  check('built-in download flow (mock engine)', true);
+  await js(`(() => {
+    const card = document.querySelector('[data-builtin-model="Qwen3-4B-q4f16_1-MLC"]');
+    [...card.querySelectorAll('button')].find(b => b.textContent.includes('Use this AI')).click();
+  })()`);
+  await sleep(400);
+  const builtinProvider = await js("window.__mindloom.state().settings.activeProvider");
+  check('provider switcher shows MindLoom Built-in in use', builtinProvider === 'builtin', builtinProvider);
+  await js(newChatJs);
+  await js("window.__mindloom.send('Hello built-in'); 'sent'");
+  await waitFor('built-in answer streamed', lastAssistantIncludes('built-in model'), 20000);
+  const builtinThinking = await js("[...document.querySelectorAll('.thinking-body')].map(e => e.textContent).join(' ')");
+  check('built-in chat streams + thinking separated', builtinThinking.includes('Built-in thinking'));
+  await js("window.__mindloom.setProvider('ollama'); 'ok'");
+
+  // Tabs/groups/pins persist across reload
+  const tabsSnapshot = await js("JSON.stringify({tabs: window.__mindloom.tabs().tabs.length, groups: window.__mindloom.tabs().groups.length, pinned: window.__mindloom.tabs().tabs.filter(t => t.pinned).length})");
+  wc.reload();
+  await waitFor('app ready after tab reload', '!!window.__mindloom');
+  await waitFor('connected after tab reload', "window.__mindloom.state().ollama === 'connected'");
+  const tabsRestored = await js("JSON.stringify({tabs: window.__mindloom.tabs().tabs.length, groups: window.__mindloom.tabs().groups.length, pinned: window.__mindloom.tabs().tabs.filter(t => t.pinned).length})");
+  check('tabs/groups/pins persist across reload', tabsSnapshot === tabsRestored, tabsSnapshot + ' vs ' + tabsRestored);
+  const tabDomAfter = await js("document.querySelectorAll('.chat-tab').length");
+  check('tab bar restored after reload', tabDomAfter >= 2, tabDomAfter + ' tabs in DOM');
   await js("window.__mindloom.showView('chat')");
 
   check('zero console errors', consoleErrors.length === 0, consoleErrors.join(' | ').slice(0, 300));

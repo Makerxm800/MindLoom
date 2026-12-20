@@ -11,6 +11,7 @@ const { validateToolArgs, needsConfirm, isPathAllowed, parseOllamaToolCalls, mer
 const { normalizeAddressInput, validateAgentUrl, isBlockedScheme, isSensitiveField } = require('../shared/browser-url');
 const { validateMcpServers, robloxPresetCommand, ROBLOX_PRESET } = require('../shared/connectors');
 const { createConnectorClient, McpStdioClient, mcpHttpRequest, mcpResultToText } = require('./connectors');
+const { createGoogleClient } = require('./google');
 
 const APP_VERSION = app.getVersion();
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36';
@@ -1455,6 +1456,33 @@ ipcMain.handle('connectors:test', async (_e, req) => {
 ipcMain.handle('connectors:tool', async (_e, req) => {
   const { id, token, baseUrl, name, args } = req || {};
   return connectorClient.runConnectorTool(id, { token, baseUrl }, name, args || {});
+});
+// Google connectors: OAuth loopback with the user's own client ID/secret.
+const googleClient = createGoogleClient((url, opts) => externalFetch(url, opts, 60000));
+function cleanGoogleCfg(raw) {
+  const c = raw && typeof raw === 'object' ? raw : {};
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+  return {
+    clientId: str(c.clientId, 300).trim(), clientSecret: str(c.clientSecret, 300),
+    accessToken: str(c.accessToken, 2000), refreshToken: str(c.refreshToken, 2000),
+    expiresAt: Number(c.expiresAt) || 0
+  };
+}
+ipcMain.handle('google:connect', async (_e, req) => {
+  const { serviceId, clientId, clientSecret } = req || {};
+  return googleClient.connect({
+    serviceId: String(serviceId || ''),
+    clientId: String(clientId || '').slice(0, 300),
+    clientSecret: String(clientSecret || '').slice(0, 300),
+    openExternal: (url) => shell.openExternal(url)
+  });
+});
+ipcMain.handle('google:test', async (_e, req) => {
+  return googleClient.testService(String((req && req.serviceId) || ''), cleanGoogleCfg(req && req.cfg));
+});
+ipcMain.handle('google:tool', async (_e, req) => {
+  const { serviceId, cfg, name, args } = req || {};
+  return googleClient.runTool(String(serviceId || ''), cleanGoogleCfg(cfg), String(name || ''), args || {});
 });
 // Roblox Studio preset: resolve the official per-OS MCP launch command here so
 // %LOCALAPPDATA% expands to the real path. Never fakes availability.
