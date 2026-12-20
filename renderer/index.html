@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark" data-accent="violet" data-font="normal">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; frame-src 'self' blob: mindloom-artifact:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; font-src 'self' data:; frame-src 'self' blob: mindloom-artifact:">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MindLoom — free local AI</title>
 <link rel="stylesheet" href="styles.css">
@@ -34,6 +34,7 @@
   <main id="main">
     <!-- Chat view -->
     <section id="view-chat" class="view">
+      <div id="chat-tabs" aria-label="Open chats"></div>
       <header id="chat-header">
         <div class="ai-identity">
           <img src="../assets/icon.png" alt="" class="ai-avatar">
@@ -83,6 +84,7 @@
       </div>
 
       <div id="composer-wrap">
+        <div id="active-skills"></div>
         <div id="attachments"></div>
         <div id="composer">
           <textarea id="composer-input" rows="1" placeholder="Message your free AI…  (Enter to send, Shift+Enter for a new line)"></textarea>
@@ -90,6 +92,7 @@
             <div class="composer-tools">
               <button id="screenshot-btn" class="tool-btn" type="button" title="Screenshot your screen and attach it for the AI to see"></button>
               <button id="prompts-btn" class="tool-btn" type="button" title="Saved prompts"></button>
+              <button id="skills-btn" class="tool-btn" type="button" title="Skills for this chat (or type /skill)"></button>
               <button id="attach-btn" class="tool-btn" type="button" title="Attach an image or a text file"></button>
               <button id="mic-btn" class="tool-btn" type="button" title="Dictate with your voice"></button>
               <button id="think-toggle" class="chip-toggle" type="button" title="Deep thinking: the AI reasons step by step before answering"></button>
@@ -110,13 +113,16 @@
       <header class="page-header">
         <div>
           <h1>AI models</h1>
-          <p>Downloaded models run 100% on your computer, free and offline. The default AI is all most people need — the rest are optional extras.</p>
+          <p>Downloaded models run 100% on your computer, free and offline. Built-in models run inside MindLoom itself; Ollama models use the free Ollama app. The default AI is all most people need — the rest are optional extras.</p>
         </div>
         <button class="ghost-btn back-btn" data-back type="button"></button>
       </header>
       <div class="page-body">
+        <h2>Built-in models (no Ollama needed)</h2>
+        <div id="builtin-models"></div>
+        <h2>Ollama models</h2>
         <div id="models-status"></div>
-        <h2>Your downloaded models</h2>
+        <h2>Your downloaded Ollama models</h2>
         <div id="installed-models"></div>
         <h2>Download more (free, from Ollama)</h2>
         <div id="catalog-models"></div>
@@ -136,7 +142,7 @@
       <header class="page-header">
         <div>
           <h1>Settings</h1>
-          <p>Assistant, memory, agent, browser, connectors, appearance and updates. Everything is saved on this computer.</p>
+          <p>Everything in one place. Everything is saved on this computer.</p>
         </div>
         <button class="ghost-btn back-btn" data-back type="button"></button>
       </header>
@@ -161,7 +167,13 @@
 <script src="../shared/artifacts.js"></script>
 <script src="../shared/browser-url.js"></script>
 <script src="../shared/connectors.js"></script>
+<script src="../shared/builtin-models.js"></script>
+<script src="../shared/skills.js"></script>
+<script src="../shared/tabs.js"></script>
+<script src="../shared/google.js"></script>
+<script src="../shared/settings-centre.js"></script>
 <script src="icons.js"></script>
+<script src="builtin-engine.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -10,7 +10,18 @@ const { toolLabel, needsConfirm, validateToolArgs, describeTool, toolDefinitions
 const { PROJECT_COLORS, PROJECT_ICONS, validateProjects, formatProjectContext, validatePrompts, BUILTIN_PROMPTS } = window.WAF;
 const { parseArtifacts, sanitizeSvg, buildArtifactHtml, validateArtifacts, extensionFor, ARTIFACT_GUIDANCE } = window.WAF;
 const { BUILTIN_CONNECTORS, TOKEN_CONNECTORS, connectorToolDefinitions, isConnectorTool, connectorForTool,
-  validateConnectorStore, validateMcpServers, mcpToolNeedsConfirm, mcpToolName, ROBLOX_PRESET, filesystemPresetCommand } = window.WAF;
+  validateConnectorStore, validateMcpServers, mcpToolNeedsConfirm, mcpToolName, ROBLOX_PRESET, filesystemPresetCommand,
+  CONNECTOR_CATEGORIES, connectorRegistry, filterConnectors } = window.WAF;
+const { BUILTIN_MODELS, builtinModelById, builtinCaps, validateBuiltinStore,
+  builtinDownloadReducer, builtinIsBusy, createThinkSplitter, builtinUnavailableReason } = window.WAF;
+const { validateSkillsStore, allSkills, skillById, enabledSkills, formatSkillsContext,
+  parseSkillCommand, findSkillByQuery, skillToMarkdown, skillFromMarkdown } = window.WAF;
+const { TAB_GROUP_COLORS, validateTabStore, tabForChat, openTab: openTabOp, closeTab: closeTabOp,
+  closeOtherTabs: closeOtherTabsOp, setTabPinned, moveTab, createGroup, assignTabToGroup,
+  updateGroup, deleteGroup, pruneTabs } = window.WAF;
+const { GOOGLE_SERVICES, googleServiceById, googleToolDefinitions, isGoogleTool,
+  googleServiceForTool, validateGoogleStore, GOOGLE_SETUP_STEPS } = window.WAF;
+const { SETTINGS_SECTIONS, sectionForCard, sectionById, searchSettings } = window.WAF;
 const icon = window.ICONS.icon;
 const api = window.mindloom;
 
@@ -33,6 +44,27 @@ let pulls = {}; // model -> {id, status, completed, total, error}
 let appInfo = { version: '1.0.0', platform: '', portable: false };
 let recognition = null;
 let speakingBtn = null;
+// Round 2 stores: built-in models, skills, chat tabs, Google connectors.
+const LS_BUILTIN = 'waf.builtin.v1';
+const LS_SKILLS = 'waf.skills.v1';
+const LS_TABS = 'waf.tabs.v1';
+const LS_GOOGLE = 'waf.google.v1';
+let builtinStore = loadStored(LS_BUILTIN, validateBuiltinStore, { downloaded: [], currentModel: '', isDefault: false });
+let skillsStore = loadStored(LS_SKILLS, validateSkillsStore, { custom: [], disabledBuiltins: [] });
+let tabStore = loadStored(LS_TABS, validateTabStore, { tabs: [], groups: [], activeTabId: '' });
+let googleStore = loadStored(LS_GOOGLE, validateGoogleStore, {});
+let builtinDownloads = {}; // modelId -> reducer state
+let builtinCancelFlags = {}; // modelId -> {cancelled}
+let builtinProbe = null; // {ok} | {ok:false, reason}
+let builtinCacheChecked = false;
+let settingsSection = 'assistant';
+let settingsQuery = '';
+let connectorsQuery = '';
+let connectorsCategory = 'all';
+function saveBuiltinStore() { builtinStore = validateBuiltinStore(builtinStore); saveStored(LS_BUILTIN, builtinStore, 'built-in models'); }
+function saveSkillsStore() { skillsStore = validateSkillsStore(skillsStore); saveStored(LS_SKILLS, skillsStore, 'skills'); }
+function saveTabStore() { tabStore = validateTabStore(tabStore); saveStored(LS_TABS, tabStore, 'tabs'); }
+function saveGoogleStore() { googleStore = validateGoogleStore(googleStore); saveStored(LS_GOOGLE, googleStore, 'Google connectors'); }
 
 function loadSettings() {
   try { return validateSettings(JSON.parse(localStorage.getItem(LS_SETTINGS) || 'null')); }
@@ -92,6 +124,7 @@ function setActiveProvider(id) {
   renderProviderPicker();
   renderModelPicker();
   renderOnboarding();
+  renderStatusPill();
 }
 function renderProviderPicker() {
   const picker = $('#provider-picker');
@@ -100,7 +133,7 @@ function renderProviderPicker() {
   for (const prov of PROVIDERS) {
     const opt = document.createElement('option');
     opt.value = prov.id;
-    opt.textContent = prov.name + (prov.type === 'free-local' ? ' · free' : prov.type === 'free-tier' ? ' · free tier' : '');
+    opt.textContent = prov.name + (prov.builtin ? ' · no Ollama' : prov.type === 'free-local' ? ' · free' : prov.type === 'free-tier' ? ' · free tier' : '');
     picker.appendChild(opt);
   }
   picker.value = activeProvider().id;
@@ -170,7 +203,11 @@ systemDark.addEventListener('change', applyAppearance);
 
 // ---------- views ----------
 function showView(name) {
-  for (const v of ['chat', 'models', 'settings']) $('#view-' + v).hidden = v !== name;
+  for (const v of ['chat', 'models', 'settings']) {
+    const el = $('#view-' + v);
+    el.hidden = v !== name;
+    if (v === name) { el.classList.remove('view-enter'); void el.offsetWidth; el.classList.add('view-enter'); }
+  }
   $('#nav-models').classList.toggle('active', name === 'models');
   $('#nav-settings').classList.toggle('active', name === 'settings');
   if (name === 'models') renderModels();
@@ -197,6 +234,7 @@ function renderChatList() {
     c.messages.some((m) => m.content.toLowerCase().includes(query))));
   if (!visible.length) {
     list.innerHTML = '<div class="chat-empty">' + (query ? 'No chats match your search.' : 'No chats yet.<br>Start one below — it is free.') + '</div>';
+    renderTabs();
     return;
   }
   for (const chat of visible) {
@@ -208,7 +246,7 @@ function renderChatList() {
       '<button class="icon-btn" data-act="rename" title="Rename">' + icon('edit', 16) + '</button>' +
       '<button class="icon-btn" data-act="delete" title="Delete">' + icon('trash', 16) + '</button></span>';
     item.querySelector('.chat-title').textContent = chat.title;
-    item.onclick = () => { activeChatId = chat.id; renderChatList(); renderMessages(); renderAgentBar(); showView('chat'); };
+    item.onclick = () => activateChat(chat.id);
     item.oncontextmenu = (e) => { e.preventDefault(); chatMenu(e.clientX, e.clientY, chat); };
     item.querySelectorAll('[data-act]').forEach((btn) => {
       btn.onclick = (e) => {
@@ -221,9 +259,11 @@ function renderChatList() {
     });
     list.appendChild(item);
   }
+  renderTabs();
 }
 function chatMenu(x, y, chat) {
   const items = [
+    { label: tabForChat(tabStore, chat.id) ? 'Go to tab' : 'Open in new tab', icon: 'layers', action: () => activateChat(chat.id) },
     { label: chat.pinned ? 'Unpin chat' : 'Pin chat', icon: 'pin', action: () => { chat.pinned = !chat.pinned; saveChats(); renderChatList(); } },
     { label: 'Rename', icon: 'edit', action: () => renameChat(chat) },
     { label: 'Export as Markdown', icon: 'download', action: () => exportChat(chat) }
@@ -259,8 +299,14 @@ function deleteChat(chat) {
     confirmText: 'Delete', danger: true,
     onConfirm: () => {
       chats = chats.filter((c) => c.id !== chat.id);
-      if (activeChatId === chat.id) activeChatId = chats.length ? sortedChats()[0].id : null;
-      saveChats(); renderChatList(); renderMessages();
+      tabStore = pruneTabs(tabStore, chats.map((c) => c.id));
+      saveTabStore();
+      const tab = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
+      if (activeChatId === chat.id) activeChatId = tab ? tab.chatId : (chats.length ? sortedChats()[0].id : null);
+      if (activeChatId && !tabForChat(tabStore, activeChatId)) {
+        tabStore = openTabOp(tabStore, activeChatId, uid); saveTabStore();
+      }
+      saveChats(); renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills();
       toast('Chat deleted.', 'success');
     }
   });
@@ -273,19 +319,183 @@ async function exportChat(chat) {
   else if (!res.canceled) toast('Export failed: ' + (res.error || 'unknown error'), 'error');
 }
 function newChat() {
-  const chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+  const chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
   chats.unshift(chat);
   activeChatId = chat.id;
-  saveChats(); renderChatList(); renderMessages(); renderAgentBar(); showView('chat');
+  tabStore = openTabOp(tabStore, chat.id, uid);
+  saveTabStore();
+  saveChats(); renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills(); showView('chat');
 }
 function ensureChat() {
   let chat = activeChat();
   if (!chat) {
-    chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+    chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
     chats.unshift(chat);
     activeChatId = chat.id;
+    tabStore = openTabOp(tabStore, chat.id, uid);
+    saveTabStore();
   }
   return chat;
+}
+
+
+// ---------- chat tabs (browser-style, pinned + groups) ----------
+function activateChat(chatId) {
+  if (!chats.some((c) => c.id === chatId)) return;
+  activeChatId = chatId;
+  tabStore = openTabOp(tabStore, chatId, uid);
+  saveTabStore();
+  renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills(); showView('chat');
+}
+function closeTabUi(tabId) {
+  const wasActive = tabStore.activeTabId === tabId;
+  tabStore = closeTabOp(tabStore, tabId);
+  saveTabStore();
+  if (!tabStore.tabs.length) { newChat(); return; }
+  if (wasActive) {
+    const tab = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
+    if (tab) { activeChatId = tab.chatId; }
+  }
+  renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills();
+}
+function tabGroupById(id) { return tabStore.groups.find((g) => g.id === id) || null; }
+function renderTabs() {
+  const bar = $('#chat-tabs');
+  if (!bar) return;
+  bar.innerHTML = '';
+  let lastGroupId = null;
+  for (const tab of tabStore.tabs) {
+    const chat = chats.find((c) => c.id === tab.chatId);
+    if (!chat) continue;
+    const group = tab.groupId ? tabGroupById(tab.groupId) : null;
+    if (group && group.id !== lastGroupId) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'tab-group-chip' + (group.collapsed ? ' collapsed' : '');
+      chip.dataset.groupId = group.id;
+      chip.title = group.name + ' — click to ' + (group.collapsed ? 'expand' : 'collapse') + ', right-click for options';
+      chip.innerHTML = '<span class="tab-group-dot" style="background:' + (PROJECT_COLOR_HEX[group.color] || '#7c5cff') + '"></span><span class="tab-group-name"></span>' +
+        '<span class="tab-group-count">' + tabStore.tabs.filter((t) => t.groupId === group.id).length + '</span>';
+      chip.querySelector('.tab-group-name').textContent = group.name;
+      chip.onclick = () => {
+        tabStore = updateGroup(tabStore, group.id, { collapsed: !group.collapsed });
+        saveTabStore(); renderTabs();
+      };
+      chip.oncontextmenu = (e) => { e.preventDefault(); groupMenu(e.clientX, e.clientY, group); };
+      bar.appendChild(chip);
+    }
+    lastGroupId = tab.groupId || null;
+    if (group && group.collapsed && tab.id !== tabStore.activeTabId) continue;
+    const el = document.createElement('div');
+    el.className = 'chat-tab' + (tab.id === tabStore.activeTabId ? ' active' : '') + (tab.pinned ? ' pinned' : '');
+    el.dataset.tabId = tab.id;
+    el.dataset.chatId = chat.id;
+    el.draggable = true;
+    el.title = chat.title + (tab.pinned ? ' (pinned tab)' : '');
+    if (group) el.style.setProperty('--tab-group-color', PROJECT_COLOR_HEX[group.color] || '#7c5cff');
+    if (group) el.classList.add('in-group');
+    el.innerHTML = (tab.pinned ? '<span class="chat-tab-pin">' + icon('pin', 13) + '</span>' : '') +
+      '<span class="chat-tab-title"></span>' +
+      (tab.pinned ? '' : '<button class="chat-tab-close" type="button" title="Close tab">' + icon('close', 12) + '</button>');
+    el.querySelector('.chat-tab-title').textContent = tab.pinned ? chat.title.slice(0, 2).toUpperCase() : chat.title;
+    el.onclick = () => activateChat(chat.id);
+    const closeBtn = el.querySelector('.chat-tab-close');
+    if (closeBtn) closeBtn.onclick = (e) => { e.stopPropagation(); closeTabUi(tab.id); };
+    el.oncontextmenu = (e) => { e.preventDefault(); tabMenu(e.clientX, e.clientY, tab, chat); };
+    el.addEventListener('dragstart', (e) => {
+      e.dataTransfer.setData('text/mindloom-tab', tab.id);
+      el.classList.add('dragging');
+    });
+    el.addEventListener('dragend', () => el.classList.remove('dragging'));
+    el.addEventListener('dragover', (e) => { e.preventDefault(); el.classList.add('drop-target'); });
+    el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
+    el.addEventListener('drop', (e) => {
+      e.preventDefault();
+      el.classList.remove('drop-target');
+      const draggedId = e.dataTransfer.getData('text/mindloom-tab');
+      if (draggedId && draggedId !== tab.id) {
+        tabStore = moveTab(tabStore, draggedId, tab.id);
+        saveTabStore(); renderTabs();
+      }
+    });
+    bar.appendChild(el);
+  }
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'chat-tab-new';
+  add.title = 'New chat tab (Ctrl+K)';
+  add.innerHTML = icon('plus', 16);
+  add.onclick = () => newChat();
+  bar.appendChild(add);
+}
+function tabMenu(x, y, tab, chat) {
+  const items = [
+    { label: tab.pinned ? 'Unpin tab' : 'Pin tab', icon: 'pin', action: () => {
+      tabStore = setTabPinned(tabStore, tab.id, !tab.pinned); saveTabStore(); renderTabs();
+    } },
+    { label: 'Rename chat', icon: 'edit', action: () => renameChat(chat) },
+    { label: 'New tab group from this tab', icon: 'layers', action: () => newGroupForTab(tab) }
+  ];
+  for (const group of tabStore.groups) {
+    if (tab.groupId !== group.id) {
+      items.push({ label: 'Add to group: ' + group.name, icon: 'layers', action: () => {
+        tabStore = assignTabToGroup(tabStore, tab.id, group.id); saveTabStore(); renderTabs();
+      } });
+    }
+  }
+  if (tab.groupId) {
+    items.push({ label: 'Remove from group', icon: 'close', action: () => {
+      tabStore = assignTabToGroup(tabStore, tab.id, ''); saveTabStore(); renderTabs();
+    } });
+  }
+  items.push({ label: 'Close tab', icon: 'close', action: () => closeTabUi(tab.id) });
+  items.push({ label: 'Close other tabs', icon: 'close', action: () => {
+    tabStore = closeOtherTabsOp(tabStore, tab.id); saveTabStore();
+    const active = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
+    if (active) activeChatId = active.chatId;
+    renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills();
+  } });
+  showContextMenu(x, y, items);
+}
+function newGroupForTab(tab) {
+  showModal({
+    title: 'New tab group', body: 'Name the group. You can add more tabs from their right-click menu.',
+    inputValue: 'Group', confirmText: 'Create group',
+    onConfirm: (val) => {
+      const name = String(val || '').trim() || 'Group';
+      const color = TAB_GROUP_COLORS[tabStore.groups.length % TAB_GROUP_COLORS.length];
+      tabStore = createGroup(tabStore, tab.id, name, color, uid);
+      saveTabStore(); renderTabs();
+      toast('Tab group "' + name + '" created.', 'success');
+    }
+  });
+}
+function groupMenu(x, y, group) {
+  const items = [
+    { label: group.collapsed ? 'Expand group' : 'Collapse group', icon: 'layers', action: () => {
+      tabStore = updateGroup(tabStore, group.id, { collapsed: !group.collapsed }); saveTabStore(); renderTabs();
+    } },
+    { label: 'Rename group', icon: 'edit', action: () => {
+      showModal({
+        title: 'Rename group', body: '', inputValue: group.name, confirmText: 'Rename',
+        onConfirm: (val) => {
+          tabStore = updateGroup(tabStore, group.id, { name: String(val || '') });
+          saveTabStore(); renderTabs();
+        }
+      });
+    } }
+  ];
+  for (const color of TAB_GROUP_COLORS) {
+    if (color !== group.color) {
+      items.push({ label: 'Colour: ' + color, icon: 'spark', action: () => {
+        tabStore = updateGroup(tabStore, group.id, { color }); saveTabStore(); renderTabs();
+      } });
+    }
+  }
+  items.push({ label: 'Delete group (tabs stay)', icon: 'trash', danger: true, action: () => {
+    tabStore = deleteGroup(tabStore, group.id); saveTabStore(); renderTabs();
+  } });
+  showContextMenu(x, y, items);
 }
 
 // ---------- Ollama status / onboarding ----------
@@ -311,6 +521,14 @@ async function refreshStatus() {
 }
 function renderStatusPill() {
   const pill = $('#status-pill');
+  if (!pill) return;
+  if (activeProvider().id === 'builtin') {
+    const m = builtinModelById(builtinStore.currentModel);
+    pill.innerHTML = '<span class="status-dot ok"></span><span></span>';
+    pill.querySelector('span:last-child').textContent = 'Built-in AI' + (m ? ' · ' + m.label : '');
+    pill.title = 'MindLoom Built-in models run inside the app (WebGPU) — no Ollama needed.';
+    return;
+  }
   let dot = '', text = '';
   if (ollama.state === 'connected') { dot = 'ok'; text = 'AI ready' + (ollama.version ? ' · Ollama ' + ollama.version : ''); }
   else if (ollama.state === 'checking') { dot = 'warn'; text = 'Starting your AI…'; }
@@ -322,6 +540,29 @@ function renderStatusPill() {
 function renderModelPicker() {
   const picker = $('#model-picker');
   const prov = activeProvider();
+  if (prov.id === 'builtin') {
+    picker.innerHTML = '';
+    const downloaded = BUILTIN_MODELS.filter((m) => builtinStore.downloaded.includes(m.id));
+    if (!downloaded.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(download one in Models)';
+      picker.appendChild(opt);
+    }
+    for (const m of downloaded) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = m.label + (builtinStore.isDefault && m.id === builtinStore.currentModel ? ' · default' : '');
+      picker.appendChild(opt);
+    }
+    picker.value = builtinStore.currentModel || '';
+    $('#ai-name').textContent = settings.assistantName;
+    const m = builtinModelById(builtinStore.currentModel);
+    $('#ai-model-line').textContent = m
+      ? m.label + ' · built-in, free, on your computer'
+      : 'Built-in AI — download a model in Models';
+    return;
+  }
   if (prov.id !== 'ollama') {
     const cfg = providerConfig(prov.id);
     picker.innerHTML = '';
@@ -385,7 +626,8 @@ function renderOnboarding() {
       '<div class="onboard-actions">' +
       '<button class="primary-btn" id="ob-download-ollama" type="button">' + icon('download', 18) + 'Download Ollama (free)</button>' +
       '<button class="ghost-btn" id="ob-start" type="button">' + icon('bolt', 18) + 'Try starting Ollama</button>' +
-      '<button class="ghost-btn" id="ob-retry" type="button">' + icon('refresh', 18) + 'Retry</button></div></div>';
+      '<button class="ghost-btn" id="ob-retry" type="button">' + icon('refresh', 18) + 'Retry</button>' +
+      '<button class="ghost-btn" id="ob-builtin" type="button">' + icon('cube', 18) + 'Use built-in models instead (no Ollama)</button></div></div>';
   } else {
     const pull = pulls[DEFAULT_MODEL];
     html = '<div class="onboard-card"><h2>One click: download your free AI</h2>' +
@@ -421,6 +663,8 @@ function renderOnboarding() {
   if (cancel) cancel.onclick = () => cancelPull(DEFAULT_MODEL);
   const modelsBtn = $('#ob-models');
   if (modelsBtn) modelsBtn.onclick = () => showView('models');
+  const builtinBtn = $('#ob-builtin');
+  if (builtinBtn) builtinBtn.onclick = () => { setActiveProvider('builtin'); showView('models'); };
 }
 
 // ---------- model downloads ----------
@@ -472,6 +716,7 @@ function capsBadges(caps) {
   return caps.map((c) => labels[c] ? '<span class="badge">' + icon(labels[c][0], 13) + labels[c][1] + '</span>' : '').join('');
 }
 function renderModels() {
+  renderBuiltinModels();
   const statusBox = $('#models-status');
   if (ollama.state !== 'connected') {
     statusBox.innerHTML = '<div class="card"><b>Ollama is not running.</b><p class="model-blurb">Free forever. No API key. No account. Install Ollama once, then download models here. Internet is only needed for downloads and optional web search.</p>' +
@@ -582,6 +827,214 @@ function renderModels() {
     }
     cat.appendChild(card);
   }
+}
+
+
+// ---------- built-in models (WebLLM, no Ollama) ----------
+async function refreshBuiltinProbe() {
+  if (!builtinProbe) builtinProbe = await window.BuiltinEngine.probe().catch(() => ({ ok: false, reason: 'error' }));
+  return builtinProbe;
+}
+async function refreshBuiltinDownloaded() {
+  // Engine cache is the source of truth; localStorage is only a hint.
+  const found = [];
+  for (const m of BUILTIN_MODELS) {
+    if (await window.BuiltinEngine.hasModel(m.id).catch(() => false)) found.push(m.id);
+  }
+  const before = builtinStore.downloaded.join(',');
+  builtinStore.downloaded = found;
+  if (builtinStore.currentModel && !found.includes(builtinStore.currentModel)) {
+    builtinStore.currentModel = found[0] || '';
+    if (!builtinStore.currentModel) builtinStore.isDefault = false;
+  }
+  if (before !== found.join(',')) saveBuiltinStore();
+  return found;
+}
+function builtinProgressHtml(modelId) {
+  const st = builtinDownloads[modelId];
+  if (!st || st.status === 'idle' || st.status === 'ready') return '';
+  if (st.status === 'error') {
+    return '<div class="progress-wrap"><div class="progress-text" style="color:var(--bad)"></div></div>';
+  }
+  const pct = Math.round((st.progress || 0) * 100);
+  return '<div class="progress-wrap"><div class="progress-bar"><div class="progress-fill" style="width:' + pct + '%"></div></div>' +
+    '<div class="progress-text">' + escapeHtml(st.status === 'cancelling' ? 'Cancelling…' : (st.text || 'Downloading…')) +
+    ' ' + pct + '%</div></div>';
+}
+function renderBuiltinModels() {
+  const box = $('#builtin-models');
+  if (!box) return;
+  box.innerHTML = '';
+  const intro = document.createElement('div');
+  intro.className = 'card builtin-intro';
+  const probeKnown = builtinProbe;
+  intro.innerHTML = '<b>Free models inside MindLoom — no Ollama, no key, no account.</b>' +
+    '<p class="model-blurb">These download once (internet needed) and then run offline on your graphics card (WebGPU). ' +
+    'The Ollama default AI below still works on any computer and sees images + thinks — built-in models are extra choices, ' +
+    'and each card says honestly what it can and cannot do.</p>' +
+    (probeKnown && !probeKnown.ok
+      ? '<p class="model-blurb" style="color:var(--warn)"></p>' +
+        '<div class="onboard-actions"><button class="ghost-btn" data-ollama-fallback type="button">' + icon('cube', 16) + 'Use the Ollama AI instead</button></div>'
+      : '');
+  if (probeKnown && !probeKnown.ok) {
+    intro.querySelector('[style]').textContent = builtinUnavailableReason(probeKnown);
+    intro.querySelector('[data-ollama-fallback]').onclick = () => {
+      setActiveProvider('ollama');
+      toast('Using your free local AI (Ollama).');
+      showView('chat');
+    };
+  }
+  box.appendChild(intro);
+  if (!builtinProbe) {
+    refreshBuiltinProbe().then(() => { if (!$('#view-models').hidden) renderBuiltinModels(); });
+  }
+  if (!builtinCacheChecked) {
+    builtinCacheChecked = true;
+    refreshBuiltinDownloaded().then(() => {
+      if (!$('#view-models').hidden) renderBuiltinModels();
+      renderModelPicker();
+    }).catch(() => {});
+  }
+  for (const m of BUILTIN_MODELS) {
+    const downloaded = builtinStore.downloaded.includes(m.id);
+    const st = builtinDownloads[m.id];
+    const busy = builtinIsBusy(st);
+    const isCurrent = activeProvider().id === 'builtin' && builtinStore.currentModel === m.id;
+    const card = document.createElement('div');
+    card.className = 'model-card' + (m.recommended ? ' default-card' : '');
+    card.dataset.builtinModel = m.id;
+    card.innerHTML = '<div class="model-main"><div class="model-title"><span></span>' +
+      (m.recommended ? '<span class="badge accent">Recommended built-in</span>' : '') +
+      (downloaded ? '<span class="badge ok">Downloaded</span>' : '') +
+      (isCurrent ? '<span class="badge ok">In use</span>' : '') +
+      (builtinStore.isDefault && builtinStore.currentModel === m.id ? '<span class="badge accent">Default AI</span>' : '') +
+      capsBadges(m.caps) + '</div>' +
+      '<div class="model-name"></div><p class="model-blurb"></p>' +
+      '<p class="model-blurb builtin-note"></p><div class="model-meta"></div>' +
+      '<div class="model-progress"></div></div>' +
+      '<div class="model-actions"></div>';
+    card.querySelector('.model-title span').textContent = m.label;
+    card.querySelector('.model-name').textContent = m.id;
+    card.querySelector('.model-blurb').textContent = m.blurb;
+    card.querySelector('.builtin-note').textContent = m.note;
+    card.querySelector('.model-meta').textContent =
+      'About ' + m.sizeGB + ' GB download · needs about ' + m.vramGB + ' GB GPU memory';
+    const progressBox = card.querySelector('.model-progress');
+    progressBox.innerHTML = builtinProgressHtml(m.id);
+    const errEl = progressBox.querySelector('.progress-text[style]');
+    if (errEl && st) errEl.textContent = st.error;
+    const actions = card.querySelector('.model-actions');
+    const mkBtn = (label, cls, fn, disabled) => {
+      const b = document.createElement('button');
+      b.className = cls; b.type = 'button'; b.innerHTML = label; b.onclick = fn;
+      if (disabled) b.disabled = true;
+      actions.appendChild(b);
+      return b;
+    };
+    if (busy) {
+      mkBtn(icon('close', 16) + 'Cancel', 'ghost-btn', () => cancelBuiltinDownload(m.id), st.status === 'cancelling');
+    } else if (!downloaded) {
+      const unavailable = builtinProbe && !builtinProbe.ok;
+      mkBtn(icon('download', 16) + 'Download free', m.recommended ? 'primary-btn' : 'ghost-btn',
+        () => downloadBuiltinModel(m.id), !!unavailable);
+      if (unavailable) {
+        const hint = document.createElement('div');
+        hint.className = 'hint';
+        hint.textContent = 'WebGPU unavailable here — see above.';
+        actions.appendChild(hint);
+      }
+    } else {
+      mkBtn('Use this AI', 'primary-btn', () => useBuiltinModel(m.id, false));
+      mkBtn('Make default', 'ghost-btn', () => useBuiltinModel(m.id, true));
+      mkBtn(icon('trash', 16) + 'Delete', 'ghost-btn danger', () => deleteBuiltinModel(m.id));
+    }
+    box.appendChild(card);
+  }
+}
+async function downloadBuiltinModel(modelId) {
+  const m = builtinModelById(modelId);
+  if (!m || builtinIsBusy(builtinDownloads[modelId])) return;
+  const probe = await refreshBuiltinProbe();
+  if (!probe.ok) {
+    toast(builtinUnavailableReason(probe), 'error');
+    renderBuiltinModels();
+    return;
+  }
+  builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'start' });
+  const flag = { cancelled: false };
+  builtinCancelFlags[modelId] = flag;
+  renderBuiltinModels();
+  try {
+    await window.BuiltinEngine.loadModel(modelId, (r) => {
+      builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId],
+        { type: 'progress', progress: r.progress, text: r.text });
+      if (!$('#view-models').hidden) renderBuiltinModels();
+    }, flag);
+    builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'ready' });
+    if (!builtinStore.downloaded.includes(modelId)) builtinStore.downloaded.push(modelId);
+    if (!builtinStore.currentModel) builtinStore.currentModel = modelId;
+    saveBuiltinStore();
+    toast(m.label + ' downloaded — it now runs inside MindLoom, offline.', 'success');
+  } catch (err) {
+    if (err && err.cancelled) {
+      builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'cancelled' });
+      toast('Download cancelled. Partial files were removed.');
+    } else {
+      const msg = 'Built-in download failed: ' + String(err && err.message || err) +
+        ' Check your internet and GPU memory, or use the Ollama AI instead.';
+      builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'error', error: msg });
+      toast(msg, 'error');
+    }
+  } finally {
+    delete builtinCancelFlags[modelId];
+    if (!$('#view-models').hidden) renderBuiltinModels();
+    renderModelPicker();
+  }
+}
+function cancelBuiltinDownload(modelId) {
+  const flag = builtinCancelFlags[modelId];
+  if (flag) flag.cancelled = true;
+  builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'cancel' });
+  renderBuiltinModels();
+  toast('Cancelling — the engine finishes its current step, then partial files are removed.');
+}
+function useBuiltinModel(modelId, makeDefault) {
+  const m = builtinModelById(modelId);
+  if (!m) return;
+  builtinStore.currentModel = modelId;
+  if (makeDefault) builtinStore.isDefault = true;
+  saveBuiltinStore();
+  setActiveProvider('builtin');
+  renderBuiltinModels();
+  toast(makeDefault
+    ? m.label + ' is now your default AI (built-in, no Ollama needed).'
+    : 'Now using ' + m.label + ' — built into MindLoom.', 'success');
+  if (!makeDefault) showView('chat');
+}
+function deleteBuiltinModel(modelId) {
+  const m = builtinModelById(modelId);
+  showModal({
+    title: 'Delete ' + (m ? m.label : modelId) + '?',
+    body: 'This removes the built-in model from this computer and frees about ' + (m ? m.sizeGB : '?') +
+      ' GB. You can download it again free any time.',
+    confirmText: 'Delete model', danger: true,
+    onConfirm: async () => {
+      try {
+        await window.BuiltinEngine.deleteModel(modelId);
+        builtinStore.downloaded = builtinStore.downloaded.filter((id) => id !== modelId);
+        if (builtinStore.currentModel === modelId) {
+          builtinStore.currentModel = builtinStore.downloaded[0] || '';
+          if (!builtinStore.currentModel) builtinStore.isDefault = false;
+        }
+        delete builtinDownloads[modelId];
+        saveBuiltinStore();
+        renderBuiltinModels(); renderModelPicker();
+        toast((m ? m.label : modelId) + ' deleted.', 'success');
+      } catch (err) {
+        toast('Delete failed: ' + String(err && err.message || err), 'error');
+      }
+    }
+  });
 }
 
 // ---------- messages ----------
@@ -803,6 +1256,13 @@ async function sendMessage() {
   const input = $('#composer-input');
   const text = input.value.trim();
   if (!text && !attachments.length) return;
+  const skillCmd = !attachments.length ? parseSkillCommand(text) : null;
+  if (skillCmd) {
+    input.value = '';
+    autoGrow();
+    handleSkillCommand(skillCmd);
+    return;
+  }
   if (imageMode) return generateImageFlow(text);
   const memCmd = settings.memoryEnabled && !attachments.length ? parseMemoryCommand(text) : null;
   if (memCmd) {
@@ -852,12 +1312,23 @@ async function sendMessage() {
     renderOnboarding();
     return;
   }
-  if (prov.id !== 'ollama') {
+  if (prov.id === 'builtin') {
+    if (!builtinStore.currentModel || !builtinStore.downloaded.includes(builtinStore.currentModel)) {
+      toast('Download a built-in model first — Models page, "Built-in models" section. Free, no Ollama needed.', 'error');
+      showView('models');
+      return;
+    }
+  } else if (prov.id !== 'ollama') {
     const cfg = providerConfig(prov.id);
-    if (!cfg.model) { toast('Set a model name for ' + prov.name + ' in Settings > Providers first.', 'error'); showView('settings'); return; }
-    if (prov.needsKey && !cfg.apiKey) { toast(prov.name + ' needs your API key — add it in Settings > Providers. The default local AI needs no key.', 'error'); showView('settings'); return; }
+    if (!cfg.model) { toast('Set a model name for ' + prov.name + ' in Settings > Models & Providers first.', 'error'); showView('settings'); return; }
+    if (prov.needsKey && !cfg.apiKey) { toast(prov.name + ' needs your API key — add it in Settings > Models & Providers. The default local AI needs no key.', 'error'); showView('settings'); return; }
   }
   const imageAtts = attachments.filter((a) => a.kind === 'image');
+  if (prov.id === 'builtin' && imageAtts.length && !builtinCaps(builtinStore.currentModel).includes('vision')) {
+    const m = builtinModelById(builtinStore.currentModel);
+    toast((m ? m.label : 'This built-in model') + ' cannot see images. Use Phi-3.5 Vision (built-in) or the Ollama default AI for images, or remove the image.', 'error');
+    return;
+  }
   if (prov.id === 'ollama' && imageAtts.length && !capsFor(currentModel).includes('vision')) {
     const entry = catalogEntry(currentModel);
     toast((entry ? entry.label : currentModel) + ' cannot see images. Switch to Qwen3-VL (the default AI) in the model picker, or remove the image.', 'error');
@@ -884,7 +1355,9 @@ async function sendMessage() {
 async function runAssistant(chat) {
   const assistantMsg = {
     role: 'assistant', content: '', thinking: '', images: [], generatedImage: '',
-    sources: [], model: activeProvider().id === 'ollama' ? currentModel : providerConfig(activeProvider().id).model,
+    sources: [], model: activeProvider().id === 'ollama' ? currentModel
+      : activeProvider().id === 'builtin' ? (builtinModelById(builtinStore.currentModel) || {}).label || builtinStore.currentModel
+      : providerConfig(activeProvider().id).model,
     fileContext: '', fileNames: [], stats: null, ts: Date.now(), toolActivity: [], artifactIds: []
   };
   chat.messages.push(assistantMsg);
@@ -927,8 +1400,14 @@ async function runAssistant(chat) {
   const useAgent = agentMode && settings.agentModeAvailable;
   let tools = [];
   if (useAgent) {
-    tools = await collectToolDefinitions();
-    if (!tools.length) toast('Agent mode is on, but every tool category is turned off in Settings > Agent — answering as normal chat.');
+    if (activeProvider().id === 'builtin' && !builtinCaps(builtinStore.currentModel).includes('tools')) {
+      const m = builtinModelById(builtinStore.currentModel);
+      toast((m ? m.label : 'This built-in model') + ' does not support Agent tools — answering as normal chat. ' +
+        'Hermes 3 Llama 8B (built-in) supports tools, or use the Ollama AI for Agent mode.');
+    } else {
+      tools = await collectToolDefinitions();
+      if (!tools.length) toast('Agent mode is on, but every tool category is turned off in Settings > Agent — answering as normal chat.');
+    }
   }
   const extraOllama = []; // tool-loop messages, Ollama shape
   const extraOpenAi = []; // tool-loop messages, OpenAI shape
@@ -962,7 +1441,62 @@ async function runAssistant(chat) {
         toolCalls: [], resolveRound: resolve
       };
       const prov = activeProvider();
-      if (prov.id !== 'ollama') {
+      if (prov.id === 'builtin') {
+        const modelId = builtinStore.currentModel;
+        const caps = builtinCaps(modelId);
+        const systemMsgs = systemContextParts(chat, searchContext).map((content) => ({ role: 'system', content }));
+        const history = chat.messages.filter((m) => m !== assistantMsg).map((m) => {
+          let content = m.role === 'user' && m.fileContext ? (m.content + '\n\n' + m.fileContext) : m.content;
+          if (m.role === 'user' && caps.includes('vision') && m.images && m.images.length) {
+            return { role: m.role, content: [
+              { type: 'text', text: content || 'Describe this image.' },
+              ...m.images.map((url) => ({ type: 'image_url', image_url: { url } }))
+            ] };
+          }
+          return { role: m.role, content };
+        }).filter((m) => m.content && (typeof m.content !== 'string' || m.content.trim()));
+        // Qwen3: /no_think turns deep thinking off for this reply.
+        if (caps.includes('thinking') && !thinkOn && /^Qwen3/.test(modelId)) {
+          const last = [...history].reverse().find((m) => m.role === 'user' && typeof m.content === 'string');
+          if (last) last.content += ' /no_think';
+        }
+        const splitter = createThinkSplitter();
+        const cancelFlag = { cancelled: false };
+        if (streaming) streaming.builtinCancel = cancelFlag;
+        const started = Date.now();
+        let tokenEstimate = 0;
+        window.BuiltinEngine.chat({
+          modelId,
+          messages: [...systemMsgs, ...history, ...extraOpenAi],
+          temperature: settings.temperature,
+          tools: tools.length ? tools : undefined,
+          cancelFlag,
+          onChunk: ({ content }) => {
+            const parts = splitter.feed(content);
+            tokenEstimate += Math.max(1, Math.round(content.length / 4));
+            if (parts.thinking || parts.content) {
+              applyStreamChunk(streaming, { type: 'chunk', thinking: parts.thinking, content: parts.content });
+            }
+          }
+        }).then((res) => {
+          const rest = splitter.flush();
+          if (rest.thinking || rest.content) {
+            applyStreamChunk(streaming, { type: 'chunk', thinking: rest.thinking, content: rest.content });
+          }
+          const seconds = Math.max(0.1, (Date.now() - started) / 1000);
+          const tokens = res.usage && res.usage.completion_tokens ? res.usage.completion_tokens : tokenEstimate;
+          resolve({
+            type: cancelFlag.cancelled || agentStop ? 'stopped' : 'done',
+            toolCalls: res.toolCalls || [],
+            stats: { tokens, seconds }
+          });
+        }).catch((err) => resolve({
+          type: 'error',
+          error: 'Built-in model failed: ' + String(err && err.message || err) +
+            ' If GPU memory ran out, try a smaller built-in model or the Ollama AI.',
+          toolCalls: []
+        }));
+      } else if (prov.id !== 'ollama') {
         const cfg = providerConfig(prov.id);
         const systemMsgs = systemContextParts(chat, searchContext).map((content) => ({ role: 'system', content }));
         const history = chat.messages.filter((m) => m !== assistantMsg).map((m) => ({
@@ -1072,24 +1606,28 @@ async function runAssistant(chat) {
   saveChats(); renderChatList(); renderMessages(); renderAgentBar();
   if (newArtifact) openArtifactPanel(chat, newArtifact);
 }
+function applyStreamChunk(s, ev) {
+  if (!s) return;
+  if (s.typing && s.typing.parentNode) s.typing.remove();
+  if (ev.thinking) {
+    s.msg.thinking += ev.thinking;
+    if (!s.thinkingBox) {
+      s.thinkingBox = thinkingEl('', true);
+      s.msgEl.insertBefore(s.thinkingBox, s.textEl);
+    }
+    s.thinkingBox.querySelector('.thinking-body').textContent = s.msg.thinking;
+  }
+  if (ev.content) {
+    s.msg.content += ev.content;
+    s.textEl.innerHTML = renderMarkdown(s.msg.content);
+  }
+  scrollMessages(false);
+}
 api.onChatEvent((ev) => {
   if (!streaming || ev.id !== streaming.id) return;
   const s = streaming;
   if (ev.type === 'chunk') {
-    if (s.typing && s.typing.parentNode) s.typing.remove();
-    if (ev.thinking) {
-      s.msg.thinking += ev.thinking;
-      if (!s.thinkingBox) {
-        s.thinkingBox = thinkingEl('', true);
-        s.msgEl.insertBefore(s.thinkingBox, s.textEl);
-      }
-      s.thinkingBox.querySelector('.thinking-body').textContent = s.msg.thinking;
-    }
-    if (ev.content) {
-      s.msg.content += ev.content;
-      s.textEl.innerHTML = renderMarkdown(s.msg.content);
-    }
-    scrollMessages(false);
+    applyStreamChunk(s, ev);
   } else if (ev.type === 'tool-calls') {
     s.toolCalls = ev.toolCalls || [];
   } else if (ev.type === 'notice') {
@@ -1339,6 +1877,27 @@ function renderSettings() {
   modelCard.appendChild(modelsBtnRow);
   grid.appendChild(modelCard);
 
+  // Built-in models summary (full catalog lives on the Models page)
+  const builtinCard = settingCard('Built-in models',
+    'Free models that run inside MindLoom itself (WebGPU) — no Ollama, no key, no account. Download and manage them on the Models page.');
+  const builtinSummary = document.createElement('p');
+  builtinSummary.className = 'sub';
+  const dlNames = BUILTIN_MODELS.filter((m) => builtinStore.downloaded.includes(m.id)).map((m) => m.label);
+  builtinSummary.textContent = dlNames.length
+    ? 'Downloaded: ' + dlNames.join(', ') + '.' +
+      (builtinStore.isDefault ? ' A built-in model is your default AI.' : '')
+    : 'None downloaded yet. Qwen3 4B is the recommended built-in AI.';
+  builtinCard.appendChild(builtinSummary);
+  const builtinActions = document.createElement('div');
+  builtinActions.className = 'onboard-actions';
+  builtinActions.innerHTML = '<button class="primary-btn" data-open-builtin type="button">' + icon('cube', 16) + 'Open built-in models</button>' +
+    (dlNames.length ? '<button class="ghost-btn" data-use-builtin type="button">Use MindLoom Built-in</button>' : '');
+  builtinActions.querySelector('[data-open-builtin]').onclick = () => showView('models');
+  const useBuiltinBtn = builtinActions.querySelector('[data-use-builtin]');
+  if (useBuiltinBtn) useBuiltinBtn.onclick = () => { setActiveProvider('builtin'); renderSettings(); toast('Using MindLoom Built-in models.'); };
+  builtinCard.appendChild(builtinActions);
+  grid.appendChild(builtinCard);
+
   // Appearance
   const appearance = settingCard('Appearance', '');
   const themeField = document.createElement('div');
@@ -1415,7 +1974,10 @@ function renderSettings() {
       '<div class="provider-head"><b></b><span class="badge' + (prov.type === 'free-local' ? ' ok' : '') + '"></span>' +
       (isActive ? '<span class="badge accent">In use</span>' : '') + '</div>' +
       '<p class="model-blurb"></p>' +
-      (prov.native
+      (prov.builtin
+        ? '<div class="onboard-actions"><button class="primary-btn" data-use type="button">Use MindLoom Built-in</button>' +
+          '<button class="ghost-btn" data-builtin-models type="button">Download built-in models</button></div>'
+        : prov.native
         ? '<div class="onboard-actions"><button class="primary-btn" data-use type="button">Use the free local AI</button></div>'
         : '<div class="field"><label>Base URL</label><input type="text" data-base spellcheck="false"></div>' +
           '<div class="field"><label>Model</label><input type="text" data-model spellcheck="false" list="models-' + prov.id + '"><datalist id="models-' + prov.id + '"></datalist>' +
@@ -1436,7 +1998,9 @@ function renderSettings() {
     box.querySelector('.model-blurb').textContent = prov.blurb;
     const useBtn = box.querySelector('[data-use]');
     useBtn.onclick = () => { setActiveProvider(prov.id); renderSettings(); toast('Now using ' + prov.name + '.', 'success'); };
-    if (!prov.native) {
+    const builtinModelsBtn = box.querySelector('[data-builtin-models]');
+    if (builtinModelsBtn) builtinModelsBtn.onclick = () => showView('models');
+    if (!prov.native && !prov.builtin) {
       const baseInput = box.querySelector('[data-base]');
       const modelInput = box.querySelector('[data-model]');
       const keyInput = box.querySelector('[data-key]');
@@ -1503,6 +2067,7 @@ function renderSettings() {
   }
   grid.appendChild(providersCard);
 
+  renderSkillsCard(grid);
   renderExtraSettings(grid, update);
 
   // Updates + about + danger
@@ -1554,12 +2119,154 @@ function renderSettings() {
       onConfirm: () => {
         chats = [];
         activeChatId = null;
-        saveChats(); renderChatList(); renderMessages();
+        tabStore = validateTabStore(null);
+        saveTabStore();
+        saveChats(); renderChatList(); renderMessages(); renderActiveSkills();
         toast('All chats deleted.', 'success');
       }
     });
   };
   grid.appendChild(danger);
+  distributeSettings(body, grid);
+  // If a connector detail modal is open, refresh it with the new state.
+  if (openConnectorEntryId && document.querySelector('[data-connector-detail]')) {
+    openConnectorDetail(openConnectorEntryId, update);
+  }
+}
+
+// ---------- settings centre shell ----------
+function distributeSettings(body, grid) {
+  const cards = [...grid.querySelectorAll(':scope > .setting-card')];
+  body.innerHTML = '';
+  const layout = document.createElement('div');
+  layout.className = 'settings-centre';
+  const nav = document.createElement('div');
+  nav.className = 'settings-nav';
+  nav.innerHTML = '<div class="search-box settings-search"><span>' + icon('search', 17) + '</span>' +
+    '<input type="text" placeholder="Search settings" autocomplete="off"></div><div class="settings-nav-list"></div>';
+  const content = document.createElement('div');
+  content.className = 'settings-content';
+  layout.appendChild(nav);
+  layout.appendChild(content);
+  body.appendChild(layout);
+  const navList = nav.querySelector('.settings-nav-list');
+  const panes = {};
+  for (const section of SETTINGS_SECTIONS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'settings-nav-btn';
+    btn.dataset.section = section.id;
+    btn.innerHTML = icon(section.icon, 18) + '<span></span>';
+    btn.querySelector('span').textContent = section.label;
+    btn.onclick = () => switchSettingsSection(section.id);
+    navList.appendChild(btn);
+    const pane = document.createElement('div');
+    pane.className = 'settings-pane';
+    pane.dataset.section = section.id;
+    pane.innerHTML = '<div class="settings-pane-head"><h2></h2><p></p></div><div class="settings-grid"></div>';
+    pane.querySelector('h2').textContent = section.label;
+    pane.querySelector('p').textContent = section.blurb;
+    content.appendChild(pane);
+    panes[section.id] = pane;
+  }
+  for (const card of cards) {
+    const title = (card.querySelector('h3') || {}).textContent || '';
+    const sectionId = sectionForCard(title);
+    panes[sectionId].querySelector('.settings-grid').appendChild(card);
+  }
+  // Search results pane
+  const resultsPane = document.createElement('div');
+  resultsPane.className = 'settings-pane settings-results';
+  resultsPane.dataset.section = '__search';
+  resultsPane.innerHTML = '<div class="settings-pane-head"><h2>Search results</h2><p></p></div><div data-results></div>';
+  content.appendChild(resultsPane);
+  const searchInput = nav.querySelector('.settings-search input');
+  searchInput.value = settingsQuery;
+  searchInput.oninput = () => {
+    settingsQuery = searchInput.value;
+    renderSettingsSearch(content, panes, resultsPane);
+  };
+  if (settingsQuery.trim()) renderSettingsSearch(content, panes, resultsPane);
+  else switchSettingsSection(settingsSection, true);
+}
+function switchSettingsSection(id, keepQuery) {
+  settingsSection = sectionById(id).id;
+  if (!keepQuery && settingsQuery) {
+    settingsQuery = '';
+    const input = document.querySelector('.settings-search input');
+    if (input) input.value = '';
+  }
+  document.querySelectorAll('.settings-nav-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.section === settingsSection && !settingsQuery.trim());
+  });
+  document.querySelectorAll('.settings-pane').forEach((pane) => {
+    const show = settingsQuery.trim()
+      ? pane.dataset.section === '__search'
+      : pane.dataset.section === settingsSection;
+    pane.hidden = !show;
+    if (show) { pane.classList.remove('pane-enter'); void pane.offsetWidth; pane.classList.add('pane-enter'); }
+  });
+  const content = document.querySelector('.settings-content');
+  if (content) content.scrollTop = 0;
+}
+function settingsSearchIndex() {
+  const index = [];
+  document.querySelectorAll('.settings-pane[data-section]').forEach((pane) => {
+    const sectionId = pane.dataset.section;
+    if (sectionId === '__search') return;
+    const section = sectionById(sectionId);
+    pane.querySelectorAll('.setting-card').forEach((card) => {
+      const cardTitle = ((card.querySelector('h3') || {}).textContent || '').trim();
+      if (cardTitle) index.push({ title: cardTitle, section: sectionId, sectionLabel: section.label, keywords: section.label });
+      const seen = new Set();
+      card.querySelectorAll('.field-row .fr-text b, .field > label, .provider-head b, .skill-card b, .connector-card-name').forEach((el) => {
+        const title = el.textContent.trim();
+        if (!title || seen.has(title)) return;
+        seen.add(title);
+        index.push({ title, section: sectionId, sectionLabel: section.label, keywords: cardTitle + ' ' + section.label });
+      });
+    });
+  });
+  return index;
+}
+function renderSettingsSearch(content, panes, resultsPane) {
+  const q = settingsQuery.trim();
+  if (!q) { switchSettingsSection(settingsSection, true); return; }
+  document.querySelectorAll('.settings-nav-btn').forEach((b) => b.classList.remove('active'));
+  document.querySelectorAll('.settings-pane').forEach((pane) => { pane.hidden = pane !== resultsPane; });
+  resultsPane.querySelector('.settings-pane-head p').textContent = 'Settings matching "' + q + '"';
+  const box = resultsPane.querySelector('[data-results]');
+  box.innerHTML = '';
+  const results = searchSettings(settingsSearchIndex(), q);
+  if (!results.length) {
+    box.innerHTML = '<div class="card"><p class="model-blurb" style="margin:0">No settings match "' + escapeHtml(q) + '". Try a shorter word, like "theme", "memory" or "google".</p></div>';
+    return;
+  }
+  for (const entry of results) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'settings-result';
+    row.innerHTML = '<span class="settings-result-title"></span><span class="badge"></span>';
+    row.querySelector('.settings-result-title').textContent = entry.title;
+    row.querySelector('.badge').textContent = entry.sectionLabel;
+    row.onclick = () => {
+      settingsQuery = '';
+      const input = document.querySelector('.settings-search input');
+      if (input) input.value = '';
+      switchSettingsSection(entry.section);
+      // Highlight the matching row/card.
+      const pane = document.querySelector('.settings-pane[data-section="' + entry.section + '"]');
+      if (!pane) return;
+      const candidates = [...pane.querySelectorAll('.field-row, .field, .setting-card, .provider-box, .skill-card, .connector-card')];
+      const hit = candidates.find((el) => el.textContent.includes(entry.title));
+      if (hit) {
+        hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        hit.classList.add('settings-highlight');
+        setTimeout(() => hit.classList.remove('settings-highlight'), 2200);
+      }
+    };
+    box.appendChild(row);
+  }
 }
 async function checkForUpdates(manual) {
   const resultEl = $('#upd-result');
@@ -1626,9 +2333,15 @@ function wireUi() {
     const prov = activeProvider();
     toast(prov.id === 'ollama'
       ? 'Using your free local AI (Ollama) — no key needed.'
-      : 'Using ' + prov.name + (prov.type === 'free-local' ? ' (free, local).' : prov.type === 'free-tier' ? ' (free tier, your key).' : ' (your API key).'));
+      : prov.id === 'builtin'
+        ? 'Using MindLoom Built-in models — inside the app, no Ollama needed.'
+        : 'Using ' + prov.name + (prov.type === 'free-local' ? ' (free, local).' : prov.type === 'free-tier' ? ' (free tier, your key).' : ' (your API key).'));
   };
   $('#model-picker').onchange = (e) => {
+    if (activeProvider().id === 'builtin') {
+      if (e.target.value) { builtinStore.currentModel = e.target.value; saveBuiltinStore(); renderModelPicker(); }
+      return;
+    }
     if (activeProvider().id !== 'ollama') return;
     currentModel = e.target.value;
     localStorage.setItem(LS_MODEL, currentModel);
@@ -1643,6 +2356,8 @@ function wireUi() {
   $('#screenshot-btn').onclick = screenshotToComposer;
   $('#prompts-btn').innerHTML = icon('book', 19);
   $('#prompts-btn').onclick = openPromptLibrary;
+  $('#skills-btn').innerHTML = icon('spark', 19);
+  $('#skills-btn').onclick = openSkillPicker;
   wireBrowserPanel();
   $('#attach-btn').innerHTML = icon('attach', 19);
   $('#attach-btn').onclick = () => $('#file-input').click();
@@ -1654,6 +2369,8 @@ function wireUi() {
     agentStop = true;
     if (pendingConfirm) pendingConfirm(false);
     if (currentExecId) api.agentCancel(currentExecId).catch(() => {});
+    if (streaming && streaming.builtinCancel) streaming.builtinCancel.cancelled = true;
+    window.BuiltinEngine.interrupt();
     if (streaming && !streaming.id.startsWith('image-')) api.chatStop(streaming.id);
   };
   $('#think-toggle').onclick = () => { thinkOn = !thinkOn; renderToggles(); };
@@ -1827,11 +2544,13 @@ function renderProjects() {
   for (const proj of projects) mkRow(proj.name, proj.id, PROJECT_COLOR_HEX[proj.color] || '#7c5cff', proj.icon, proj);
 }
 function newChatInProject(projectId) {
-  const chat = { id: uid(), projectId, artifacts: [], title: 'New chat', pinned: false, createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+  const chat = { id: uid(), projectId, artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
   chats.unshift(chat);
   activeChatId = chat.id;
   activeProjectId = projectId;
-  saveChats(); renderProjects(); renderChatList(); renderMessages(); showView('chat');
+  tabStore = openTabOp(tabStore, chat.id, uid);
+  saveTabStore();
+  saveChats(); renderProjects(); renderChatList(); renderMessages(); renderActiveSkills(); showView('chat');
 }
 function deleteProject(proj) {
   showModal({
@@ -1951,6 +2670,253 @@ function editProject(existing) {
   backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) closeModal(); });
   root.appendChild(backdrop);
   setTimeout(() => q('[data-name]').focus(), 30);
+}
+
+
+// ---------- skills ----------
+function chatSkillIds(chat) { return chat && Array.isArray(chat.skillIds) ? chat.skillIds : []; }
+function renderActiveSkills() {
+  const box = $('#active-skills');
+  if (!box) return;
+  box.innerHTML = '';
+  const chat = activeChat();
+  const ids = chatSkillIds(chat);
+  if (!ids.length) { box.hidden = true; return; }
+  box.hidden = false;
+  const label = document.createElement('span');
+  label.className = 'active-skills-label';
+  label.textContent = 'Skills:';
+  box.appendChild(label);
+  for (const id of ids) {
+    const skill = skillById(skillsStore, id);
+    if (!skill) continue;
+    const chip = document.createElement('span');
+    chip.className = 'skill-chip' + (skill.enabled ? '' : ' disabled');
+    chip.innerHTML = icon(skill.icon || 'spark', 13) + '<span></span>' +
+      '<button type="button" title="Turn off for this chat">' + icon('close', 11) + '</button>';
+    chip.querySelector('span').textContent = skill.name + (skill.enabled ? '' : ' (disabled in Settings)');
+    chip.querySelector('button').onclick = () => toggleChatSkill(id, false);
+    box.appendChild(chip);
+  }
+}
+function toggleChatSkill(skillId, force) {
+  const chat = ensureChat();
+  if (!Array.isArray(chat.skillIds)) chat.skillIds = [];
+  const has = chat.skillIds.includes(skillId);
+  const turnOn = force === undefined ? !has : !!force;
+  if (turnOn && !has) chat.skillIds.push(skillId);
+  if (!turnOn) chat.skillIds = chat.skillIds.filter((id) => id !== skillId);
+  saveChats();
+  renderActiveSkills();
+  const skill = skillById(skillsStore, skillId);
+  toast((skill ? skill.name : 'Skill') + (turnOn ? ' on for this chat.' : ' off for this chat.'));
+  return turnOn;
+}
+function handleSkillCommand(cmd) {
+  if (cmd.action === 'list') { openSkillPicker(); return; }
+  if (cmd.action === 'off') {
+    const chat = ensureChat();
+    chat.skillIds = [];
+    saveChats(); renderActiveSkills();
+    toast('All skills off for this chat.');
+    return;
+  }
+  const skill = findSkillByQuery(skillsStore, cmd.query);
+  if (!skill) {
+    toast('No enabled skill matches "' + cmd.query + '". Type /skills to see the list.', 'error');
+    return;
+  }
+  toggleChatSkill(skill.id);
+}
+function openSkillPicker() {
+  const chat = ensureChat();
+  const root = $('#modal-root');
+  root.innerHTML = '';
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = '<div class="modal wide" role="dialog" aria-modal="true"><h3>Skills for this chat</h3>' +
+    '<p>Skills add instructions for this chat only — like Code Helper or Roblox Luau. ' +
+    'Tip: type <code>/skill code</code> in the message box, or <code>/skill off</code>.</p>' +
+    '<div data-list></div>' +
+    '<div class="modal-actions"><button class="ghost-btn" data-manage type="button">Manage skills in Settings</button>' +
+    '<span class="spacer"></span><button class="primary-btn" data-cancel type="button">Done</button></div></div>';
+  const list = backdrop.querySelector('[data-list]');
+  const renderList = () => {
+    list.innerHTML = '';
+    for (const skill of allSkills(skillsStore)) {
+      const active = chatSkillIds(chat).includes(skill.id);
+      const row = document.createElement('div');
+      row.className = 'list-row skill-row' + (active ? ' active' : '');
+      row.innerHTML = '<span class="skill-icon">' + icon(skill.icon || 'spark', 18) + '</span>' +
+        '<span class="list-row-text"><b></b><br><span class="muted"></span></span>' +
+        (skill.builtin ? '<span class="badge">Built-in</span>' : '<span class="badge">Custom</span>');
+      row.querySelector('b').textContent = skill.name;
+      row.querySelector('.muted').textContent = skill.enabled ? skill.description : skill.description + ' (disabled in Settings)';
+      const sw = connectorSwitch(active, (v) => {
+        if (!skill.enabled && v) { toast(skill.name + ' is disabled — enable it in Settings > Skills first.'); renderList(); return; }
+        toggleChatSkill(skill.id, v);
+        renderList();
+      }, 'Use ' + skill.name + ' in this chat');
+      row.appendChild(sw);
+      list.appendChild(row);
+    }
+  };
+  renderList();
+  backdrop.querySelector('[data-cancel]').onclick = closeModal;
+  backdrop.querySelector('[data-manage]').onclick = () => {
+    closeModal();
+    settingsSection = 'skills';
+    showView('settings');
+  };
+  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) closeModal(); });
+  root.appendChild(backdrop);
+}
+function editCustomSkill(existing) {
+  const root = $('#modal-root');
+  root.innerHTML = '';
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = '<div class="modal wide" role="dialog" aria-modal="true"><h3>' +
+    (existing ? 'Edit skill' : 'Create skill') + '</h3>' +
+    '<p>A skill is a name plus instructions the AI follows when the skill is on in a chat.</p>' +
+    '<div class="field"><label>Skill name</label><input type="text" data-name maxlength="80" placeholder="e.g. Homework Helper"></div>' +
+    '<div class="field"><label>Short description</label><input type="text" data-desc maxlength="300" placeholder="One line: what this skill is for"></div>' +
+    '<div class="field"><label>Instructions</label><textarea data-instructions rows="7" placeholder="How the AI should behave when this skill is on…"></textarea></div>' +
+    '<div class="modal-actions">' +
+    (existing ? '<button class="ghost-btn danger" data-delete type="button">Delete skill</button>' : '') +
+    '<span class="spacer"></span><button class="ghost-btn" data-cancel type="button">Cancel</button>' +
+    '<button class="primary-btn" data-ok type="button">' + (existing ? 'Save skill' : 'Create skill') + '</button></div></div>';
+  const q = (sel) => backdrop.querySelector(sel);
+  if (existing) {
+    q('[data-name]').value = existing.name;
+    q('[data-desc]').value = existing.description || '';
+    q('[data-instructions]').value = existing.instructions;
+  }
+  q('[data-cancel]').onclick = closeModal;
+  const del = q('[data-delete]');
+  if (del) del.onclick = () => {
+    skillsStore.custom = skillsStore.custom.filter((x) => x.id !== existing.id);
+    saveSkillsStore();
+    for (const c of chats) if (Array.isArray(c.skillIds)) c.skillIds = c.skillIds.filter((id) => id !== existing.id);
+    saveChats(); renderActiveSkills();
+    closeModal(); renderSettings();
+    toast('Skill deleted.', 'success');
+  };
+  q('[data-ok]').onclick = () => {
+    const name = q('[data-name]').value.trim();
+    const instructions = q('[data-instructions]').value.trim();
+    if (!name) { toast('Give the skill a name first.'); return; }
+    if (!instructions) { toast('Write the skill instructions first.'); return; }
+    const baseId = existing ? existing.id
+      : name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'custom-skill';
+    let id = baseId;
+    if (!existing) {
+      let n = 2;
+      while (skillById(skillsStore, id)) id = baseId + '-' + (n++);
+    }
+    const skill = {
+      id, name, icon: existing ? existing.icon : 'spark',
+      description: q('[data-desc]').value.trim(), instructions,
+      enabled: existing ? existing.enabled : true,
+      createdAt: existing ? existing.createdAt : Date.now(), updatedAt: Date.now()
+    };
+    if (existing) {
+      const idx = skillsStore.custom.findIndex((x) => x.id === existing.id);
+      if (idx >= 0) skillsStore.custom[idx] = skill;
+    } else {
+      skillsStore.custom.push(skill);
+    }
+    saveSkillsStore();
+    closeModal(); renderSettings(); renderActiveSkills();
+    toast(existing ? 'Skill saved.' : 'Skill created — turn it on in a chat with the Skills button or /skill.', 'success');
+  };
+  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) closeModal(); });
+  root.appendChild(backdrop);
+  setTimeout(() => q('[data-name]').focus(), 30);
+}
+function renderSkillsCard(grid) {
+  const card = settingCard('Skills',
+    'Instruction packs for your AI — like Code Helper or Roblox Luau. Turn a skill on per chat with the Skills button in the composer or by typing /skill. ' +
+    'Enabled skills can be used in chats; disabled ones stay hidden. Custom skills are saved only on this computer.');
+  const gridEl = document.createElement('div');
+  gridEl.className = 'skills-grid';
+  for (const skill of allSkills(skillsStore)) {
+    const box = document.createElement('div');
+    box.className = 'skill-card' + (skill.enabled ? ' active' : '');
+    box.dataset.skillId = skill.id;
+    box.innerHTML = '<div class="provider-head"><span class="skill-icon">' + icon(skill.icon || 'spark', 19) + '</span><b></b>' +
+      (skill.builtin ? '' : '<span class="badge">Custom</span>') + '<span class="spacer"></span></div>' +
+      '<p class="model-blurb"></p>' +
+      '<details class="skill-instructions"><summary>Instructions</summary><p></p></details>' +
+      '<div class="onboard-actions"></div>';
+    box.querySelector('b').textContent = skill.name;
+    box.querySelector('.model-blurb').textContent = skill.description;
+    box.querySelector('.skill-instructions p').textContent = skill.instructions;
+    box.querySelector('.provider-head').appendChild(connectorSwitch(skill.enabled, (v) => {
+      if (skill.builtin) {
+        skillsStore.disabledBuiltins = v
+          ? skillsStore.disabledBuiltins.filter((id) => id !== skill.id)
+          : [...new Set([...skillsStore.disabledBuiltins, skill.id])];
+      } else {
+        const custom = skillsStore.custom.find((x) => x.id === skill.id);
+        if (custom) custom.enabled = v;
+      }
+      saveSkillsStore();
+      renderSettings(); renderActiveSkills();
+      toast(skill.name + (v ? ' enabled.' : ' disabled.'));
+    }, 'Enable ' + skill.name));
+    const actions = box.querySelector('.onboard-actions');
+    const useBtn = document.createElement('button');
+    useBtn.className = 'ghost-btn small'; useBtn.type = 'button';
+    useBtn.textContent = 'Use in current chat';
+    useBtn.onclick = () => {
+      if (!skill.enabled) { toast(skill.name + ' is disabled — enable it first.'); return; }
+      toggleChatSkill(skill.id, true);
+      showView('chat');
+    };
+    actions.appendChild(useBtn);
+    if (!skill.builtin) {
+      const editBtn = document.createElement('button');
+      editBtn.className = 'ghost-btn small'; editBtn.type = 'button'; editBtn.textContent = 'Edit';
+      editBtn.onclick = () => editCustomSkill(skill);
+      actions.appendChild(editBtn);
+    }
+    const exportBtn = document.createElement('button');
+    exportBtn.className = 'ghost-btn small'; exportBtn.type = 'button'; exportBtn.textContent = 'Export .md';
+    exportBtn.onclick = async () => {
+      const res = await api.saveFile({ defaultName: skill.id + '.md', content: skillToMarkdown(skill) });
+      if (res.ok) toast('Skill exported.', 'success');
+      else if (!res.canceled) toast('Export failed: ' + (res.error || ''), 'error');
+    };
+    actions.appendChild(exportBtn);
+    gridEl.appendChild(box);
+  }
+  card.appendChild(gridEl);
+  const actions = document.createElement('div');
+  actions.className = 'onboard-actions';
+  actions.innerHTML = '<button class="primary-btn" data-create type="button">' + icon('plus', 16) + 'Create custom skill</button>' +
+    '<button class="ghost-btn" data-import type="button">' + icon('download', 16) + 'Import skill (.md)</button>' +
+    '<input type="file" data-import-input hidden accept=".md,.markdown,.txt">';
+  actions.querySelector('[data-create]').onclick = () => editCustomSkill(null);
+  const importInput = actions.querySelector('[data-import-input]');
+  actions.querySelector('[data-import]').onclick = () => importInput.click();
+  importInput.onchange = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const skill = skillFromMarkdown(await file.text(), file.name);
+    if (!skill) { toast('That file does not look like a skill (.md with a name and instructions).', 'error'); return; }
+    let id = skill.id;
+    let n = 2;
+    while (skillById(skillsStore, id)) id = skill.id + '-' + (n++);
+    skill.id = id;
+    skillsStore.custom.push(skill);
+    saveSkillsStore();
+    renderSettings();
+    toast('Skill "' + skill.name + '" imported.', 'success');
+  };
+  card.appendChild(actions);
+  grid.appendChild(card);
 }
 
 // ---------- saved prompts ----------
@@ -2438,6 +3404,10 @@ function systemContextParts(chat, searchContext) {
     const ctx = formatProjectContext(proj);
     if (ctx) parts.push(ctx);
   }
+  if (chat && chat.skillIds && chat.skillIds.length) {
+    const skillCtx = formatSkillsContext(skillsStore, chat.skillIds);
+    if (skillCtx) parts.push(skillCtx);
+  }
   if (settings.artifactsEnabled) parts.push(ARTIFACT_GUIDANCE);
   if (agentMode && settings.agentModeAvailable) {
     const folder = effectiveProjectFolder(chat);
@@ -2457,7 +3427,7 @@ function systemContextParts(chat, searchContext) {
 // Tool definitions for this run: built-ins gated by Settings toggles, plus
 // enabled token connectors and discovered MCP tools.
 async function collectToolDefinitions() {
-  const extra = connectorToolDefinitions(connectorStore);
+  const extra = [...connectorToolDefinitions(connectorStore), ...googleToolDefinitions(googleStore)];
   mcpToolMap = {};
   for (const server of mcpServers) {
     if (!server.enabled) continue;
@@ -2488,9 +3458,13 @@ async function collectToolDefinitions() {
   return toolDefinitionsForSettings(settings, extra);
 }
 function toolDisplayLabel(name) {
+  if (isGoogleTool(name)) {
+    const svc = googleServiceForTool(name);
+    return (svc ? svc.name + ': ' : '') + name.replace(/^(gmail|drive|calendar)_/, '').replace(/_/g, ' ');
+  }
   if (isConnectorTool(name)) {
     const conn = connectorForTool(name);
-    return (conn ? conn.name + ': ' : '') + name.replace(/^(github|notion|slack)_/, '').replace(/_/g, ' ');
+    return (conn ? conn.name + ': ' : '') + name.replace(/^(github|notion|slack|discord)_/, '').replace(/_/g, ' ');
   }
   const mcp = mcpToolMap[name];
   if (mcp) return mcp.server.name + ': ' + mcp.toolName.replace(/_/g, ' ');
@@ -2508,12 +3482,57 @@ async function executeToolCall(chat, call) {
   const name = call.name;
   const args = call.args && typeof call.args === 'object' ? call.args : {};
   const folder = effectiveProjectFolder(chat);
+  // Google connectors (OAuth, user's own client).
+  if (isGoogleTool(name)) {
+    const svc = googleServiceForTool(name);
+    const cfg = googleStore[svc.id] || {};
+    if (!cfg.enabled || !cfg.refreshToken) {
+      return { res: { ok: false, error: svc.name + ' is not connected. Ask the user to connect it in Settings > Connectors.' } };
+    }
+    if (name === 'gmail_send') {
+      const ok = await confirmAction({
+        title: 'Send this email?',
+        body: 'To: ' + (args.to || '') + '\nSubject: ' + (args.subject || '') +
+          '\n\nThe AI will send exactly this email from your Gmail. MindLoom asks every time.',
+        pre: String(args.body || ''),
+        confirmText: 'Send email'
+      });
+      if (!ok) return { denied: true, res: { ok: false, error: 'The user declined to send the email.' } };
+    }
+    if (name === 'calendar_create_event') {
+      const ok = await confirmAction({
+        title: 'Create this calendar event?',
+        body: (args.title || '') + '\n' + (args.start || '') + ' → ' + (args.end || '') +
+          (args.location ? '\nLocation: ' + args.location : '') +
+          '\n\nMindLoom asks every time before creating events.',
+        pre: args.description ? String(args.description) : undefined,
+        confirmText: 'Create event'
+      });
+      if (!ok) return { denied: true, res: { ok: false, error: 'The user declined to create the calendar event.' } };
+    }
+    const res = await api.googleTool({ serviceId: svc.id, cfg, name, args })
+      .catch((e) => ({ ok: false, error: String(e) }));
+    if (res && res.tokens) {
+      googleStore[svc.id] = { ...cfg, ...res.tokens };
+      saveGoogleStore();
+    }
+    return { res };
+  }
   // Token connectors.
   if (isConnectorTool(name)) {
     const conn = connectorForTool(name);
     const cfg = connectorStore[conn.id] || {};
     if (!cfg.enabled || !cfg.token) {
       return { res: { ok: false, error: conn.name + ' is not connected. Ask the user to connect it in Settings > Connectors.' } };
+    }
+    if (name === 'discord_send_message') {
+      const ok = await confirmAction({
+        title: 'Send this Discord message?',
+        body: 'Channel ID: ' + (args.channelId || '') + '\n\nThe AI will send exactly this message as your Discord bot. MindLoom asks every time.',
+        pre: String(args.text || ''),
+        confirmText: 'Send message'
+      });
+      if (!ok) return { denied: true, res: { ok: false, error: 'The user declined to send the Discord message.' } };
     }
     if (name === 'slack_send_message') {
       const ok = await confirmAction({
@@ -2817,98 +3836,387 @@ function connectorSwitch(value, onChange, title) {
   input.onchange = () => onChange(input.checked);
   return label;
 }
+let openConnectorEntryId = '';
+function connectorEntries() {
+  return connectorRegistry({
+    settings, connectorStore, googleStore, mcpServers, googleServices: GOOGLE_SERVICES
+  });
+}
 function renderConnectorsCard(grid, update) {
-  const card = settingCard('Connectors', 'Extra tools for the AI in Agent mode. Built-ins need no account. Token connectors use your own token, saved only on this computer and sent only to that service. Custom MCP servers run commands you choose — only add servers you trust.');
-  // Built-ins mirror the toggles.
-  for (const conn of BUILTIN_CONNECTORS) {
-    const box = document.createElement('div');
-    box.className = 'provider-box';
-    box.innerHTML = '<div class="provider-head">' + icon(conn.icon, 18) + '<b></b><span class="badge ok">Built-in</span><span class="spacer"></span></div>' +
-      '<p class="model-blurb"></p>';
-    box.querySelector('b').textContent = conn.name;
-    box.querySelector('.model-blurb').textContent = conn.blurb;
-    box.querySelector('.provider-head').appendChild(connectorSwitch(settings[conn.setting], (v) => {
+  const card = settingCard('Connectors',
+    'Extra tools for the AI in Agent mode. Built-ins need no account. Google uses your own Google Cloud client; ' +
+    'token connectors use your own token. Secrets are saved only on this computer and sent only to that service. ' +
+    'Custom MCP servers run commands you choose — only add servers you trust.');
+  card.classList.add('connectors-centre-card');
+  const controls = document.createElement('div');
+  controls.className = 'connectors-controls';
+  controls.innerHTML = '<div class="search-box"><span>' + icon('search', 17) + '</span>' +
+    '<input type="text" data-conn-search placeholder="Search connectors" autocomplete="off"></div>' +
+    '<div class="connector-categories"></div>';
+  const searchInput = controls.querySelector('[data-conn-search]');
+  searchInput.value = connectorsQuery;
+  const cats = controls.querySelector('.connector-categories');
+  for (const cat of [{ id: 'all', label: 'All' }, ...CONNECTOR_CATEGORIES]) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'seg-btn small' + (connectorsCategory === cat.id ? ' selected' : '');
+    b.dataset.category = cat.id;
+    b.textContent = cat.label;
+    b.onclick = () => {
+      connectorsCategory = cat.id;
+      cats.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('selected', x.dataset.category === cat.id));
+      renderConnectorGrid(gridEl, update);
+    };
+    cats.appendChild(b);
+  }
+  card.appendChild(controls);
+  const gridEl = document.createElement('div');
+  gridEl.className = 'connectors-grid';
+  card.appendChild(gridEl);
+  searchInput.oninput = () => {
+    connectorsQuery = searchInput.value;
+    renderConnectorGrid(gridEl, update);
+  };
+  renderConnectorGrid(gridEl, update);
+  grid.appendChild(card);
+}
+const CONNECTOR_CATEGORY_COLORS = {
+  builtin: '#7c5cff', google: '#3b82f6', productivity: '#14b8a6',
+  developer: '#f59e0b', chat: '#f43f5e', games: '#22c55e', custom: '#9aa3c7'
+};
+function renderConnectorGrid(gridEl, update) {
+  gridEl.innerHTML = '';
+  const entries = filterConnectors(connectorEntries(), connectorsQuery, connectorsCategory);
+  if (!entries.length) {
+    gridEl.innerHTML = '<div class="card"><p class="model-blurb" style="margin:0">No connectors match. Try another search or category.</p></div>';
+    return;
+  }
+  for (const entry of entries) {
+    const card = document.createElement('div');
+    card.className = 'connector-card' + (entry.status === 'connected' || entry.status === 'on' ? ' active' : '');
+    card.dataset.connectorId = entry.id;
+    const connected = entry.status === 'connected' || entry.status === 'on';
+    card.innerHTML =
+      '<div class="connector-card-head">' +
+      '<span class="connector-avatar" style="background:' + (CONNECTOR_CATEGORY_COLORS[entry.category] || '#7c5cff') + '"></span>' +
+      '<div class="connector-card-titles"><span class="connector-card-name"></span>' +
+      '<span class="connector-card-purpose"></span></div></div>' +
+      '<div class="connector-card-meta">' +
+      '<span class="badge status-pill-conn' + (connected ? ' ok' : '') + '"></span>' +
+      (entry.readOnly ? '<span class="badge">Read-only</span>' : '') +
+      (entry.account ? '<span class="connector-account"></span>' : '') +
+      '</div>' +
+      (entry.tools.length
+        ? '<details class="connector-tools"><summary>' + entry.tools.length + ' tool' + (entry.tools.length === 1 ? '' : 's') + ' for the AI</summary><ul>' +
+          entry.tools.map((t) => '<li><code>' + escapeHtml(t) + '</code></li>').join('') + '</ul></details>'
+        : '') +
+      '<div class="connector-card-actions"></div>';
+    card.querySelector('.connector-avatar').textContent = entry.name.replace(/^Google /, '').slice(0, 1).toUpperCase();
+    card.querySelector('.connector-card-name').textContent = entry.name;
+    card.querySelector('.connector-card-purpose').textContent = entry.purpose;
+    card.querySelector('.status-pill-conn').textContent = entry.statusLabel;
+    const accountEl = card.querySelector('.connector-account');
+    if (accountEl) accountEl.textContent = entry.account;
+    const actions = card.querySelector('.connector-card-actions');
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = connected ? 'ghost-btn' : 'primary-btn';
+    mainBtn.textContent = entry.kind === 'add-custom' ? 'Add server'
+      : entry.kind === 'builtin' ? 'Details'
+      : connected ? 'Manage' : 'Connect';
+    mainBtn.onclick = () => {
+      if (entry.kind === 'add-custom') editMcpServer(null);
+      else openConnectorDetail(entry.id, update);
+    };
+    actions.appendChild(mainBtn);
+    // Enable toggle where it makes sense.
+    const toggle = connectorEnableToggle(entry, update);
+    if (toggle) {
+      const wrap = document.createElement('span');
+      wrap.className = 'connector-toggle-wrap';
+      const lab = document.createElement('span');
+      lab.textContent = 'Enabled';
+      wrap.appendChild(lab);
+      wrap.appendChild(toggle);
+      actions.appendChild(wrap);
+    }
+    gridEl.appendChild(card);
+  }
+}
+function connectorEnableToggle(entry, update) {
+  if (entry.kind === 'builtin') {
+    const conn = BUILTIN_CONNECTORS.find((c) => c.id === entry.refId);
+    if (!conn) return null;
+    return connectorSwitch(settings[conn.setting], (v) => {
       const patch = {};
       patch[conn.setting] = v;
-      if (conn.setting === 'webSearchDefault') { webOn = v; }
+      if (conn.setting === 'webSearchDefault') webOn = v;
       update(patch);
       renderToggles();
       renderSettings();
-    }, 'Enable ' + conn.name));
-    card.appendChild(box);
+    }, 'Enable ' + conn.name);
   }
-  // Token connectors.
-  for (const conn of TOKEN_CONNECTORS) {
-    const cfg = connectorStore[conn.id] || { enabled: false, token: '', baseUrl: '' };
+  if (entry.kind === 'token') {
+    const cfg = connectorStore[entry.refId];
+    if (!cfg || !cfg.token) return null;
+    return connectorSwitch(cfg.enabled, (v) => {
+      connectorStore[entry.refId] = { ...cfg, enabled: v };
+      saveConnectorStore();
+      renderSettings();
+      toast(entry.name + (v ? ' enabled for Agent mode.' : ' disabled.'));
+    }, 'Enable ' + entry.name + ' tools');
+  }
+  if (entry.kind === 'google') {
+    const cfg = googleStore[entry.refId];
+    if (!cfg || !cfg.refreshToken) return null;
+    return connectorSwitch(cfg.enabled, (v) => {
+      googleStore[entry.refId] = { ...cfg, enabled: v };
+      saveGoogleStore();
+      renderSettings();
+      toast(entry.name + (v ? ' enabled for Agent mode.' : ' disabled.'));
+    }, 'Enable ' + entry.name + ' tools');
+  }
+  if (entry.kind === 'mcp-preset' || entry.kind === 'custom-mcp') {
+    const server = entry.kind === 'mcp-preset'
+      ? mcpServers.find((sv) => sv.preset === entry.refId)
+      : mcpServers.find((sv) => sv.id === entry.refId);
+    if (!server) return null;
+    return connectorSwitch(server.enabled, (v) => {
+      server.enabled = v;
+      saveMcpServers();
+      if (!v) api.mcpStop(server.id).catch(() => {});
+      renderSettings();
+      toast(server.name + ' tools ' + (v ? 'enabled' : 'disabled') + '.');
+    }, 'Enable ' + server.name + ' tools');
+  }
+  return null;
+}
+// Connect / manage modal: steps, permissions, token or OAuth, tools, test,
+// disconnect. Reuses the detailed builders for MCP presets/custom servers.
+function openConnectorDetail(entryId, update) {
+  const entry = connectorEntries().find((e) => e.id === entryId);
+  if (!entry) return;
+  openConnectorEntryId = entryId;
+  const root = $('#modal-root');
+  root.innerHTML = '';
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = '<div class="modal wide connector-detail" role="dialog" aria-modal="true" data-connector-detail>' +
+    '<div class="connector-detail-head"><span class="connector-avatar" style="background:' +
+    (CONNECTOR_CATEGORY_COLORS[entry.category] || '#7c5cff') + '"></span>' +
+    '<div><h3></h3><p class="connector-detail-purpose"></p></div>' +
+    '<span class="spacer"></span><span class="badge' + (entry.status === 'connected' || entry.status === 'on' ? ' ok' : '') + '"></span>' +
+    '<button class="icon-btn" data-close type="button" title="Close">' + icon('close', 18) + '</button></div>' +
+    '<div data-detail-body></div></div>';
+  backdrop.querySelector('.connector-avatar').textContent = entry.name.replace(/^Google /, '').slice(0, 1).toUpperCase();
+  backdrop.querySelector('h3').textContent = entry.name;
+  backdrop.querySelector('.connector-detail-purpose').textContent = entry.purpose;
+  backdrop.querySelector('.badge').textContent = entry.statusLabel + (entry.account ? ' · ' + entry.account : '');
+  backdrop.querySelector('[data-close]').onclick = () => { openConnectorEntryId = ''; closeModal(); };
+  backdrop.addEventListener('mousedown', (e) => {
+    if (e.target === backdrop) { openConnectorEntryId = ''; closeModal(); }
+  });
+  const body = backdrop.querySelector('[data-detail-body]');
+  buildConnectorDetailBody(body, entry, update);
+  root.appendChild(backdrop);
+}
+function detailSection(title, items) {
+  if (!items || !items.length) return '';
+  return '<div class="field"><label>' + escapeHtml(title) + '</label><ul class="steps">' +
+    items.map((i) => '<li>' + escapeHtml(i) + '</li>').join('') + '</ul></div>';
+}
+function detailTools(tools) {
+  if (!tools || !tools.length) return '';
+  return '<details class="connector-tools" open><summary>Tools the AI can use (' + tools.length + ')</summary><ul>' +
+    tools.map((t) => '<li><code>' + escapeHtml(t.name) + '</code> — ' + escapeHtml(t.description) + '</li>').join('') +
+    '</ul></details>';
+}
+function buildConnectorDetailBody(body, entry, update) {
+  body.innerHTML = '';
+  if (entry.kind === 'builtin') {
+    const conn = BUILTIN_CONNECTORS.find((c) => c.id === entry.refId);
     const box = document.createElement('div');
-    box.className = 'provider-box' + (cfg.token ? ' active' : '');
-    box.innerHTML = '<div class="provider-head">' + icon(conn.icon, 18) + '<b></b>' +
-      '<span class="badge' + (cfg.token ? ' ok' : '') + '">' + (cfg.token ? 'Connected' : 'Not connected') + '</span>' +
-      (conn.readOnly ? '<span class="badge">Read-only</span>' : '') +
-      '<span class="spacer"></span></div>' +
-      '<p class="model-blurb"></p>' +
-      '<div class="field"><label></label><div class="key-row">' +
-      '<input type="password" data-token autocomplete="off" placeholder="Paste your token — stored only on this computer">' +
-      '<button class="ghost-btn" data-show type="button">Show</button></div></div>' +
-      '<div class="onboard-actions">' +
-      '<button class="primary-btn" data-connect type="button">' + (cfg.token ? 'Save token' : 'Connect') + '</button>' +
-      '<button class="ghost-btn" data-test type="button">Test connection</button>' +
-      (cfg.token ? '<button class="ghost-btn danger" data-disconnect type="button">Disconnect</button>' : '') +
-      '<button class="ghost-btn" data-get-token type="button">Get a token</button></div>' +
-      '<div class="hint" data-result></div>';
-    box.querySelector('b').textContent = conn.name;
+    box.innerHTML = '<p class="model-blurb"></p>';
     box.querySelector('.model-blurb').textContent = conn.blurb;
-    box.querySelector('.field label').textContent = conn.tokenLabel;
-    const tokenInput = box.querySelector('[data-token]');
-    tokenInput.value = cfg.token || '';
-    const resultEl = box.querySelector('[data-result]');
-    box.querySelector('.provider-head').appendChild(connectorSwitch(cfg.enabled, (v) => {
-      connectorStore[conn.id] = { ...cfg, enabled: v };
-      saveConnectorStore();
-      toast(conn.name + (v ? ' enabled for Agent mode.' : ' disabled.'));
-    }, 'Enable ' + conn.name + ' tools'));
-    box.querySelector('[data-show]').onclick = (e) => {
-      const showing = tokenInput.type === 'text';
-      tokenInput.type = showing ? 'password' : 'text';
-      e.target.textContent = showing ? 'Show' : 'Hide';
-    };
-    box.querySelector('[data-connect]').onclick = () => {
-      const token = tokenInput.value.trim();
-      if (!token) { toast('Paste a ' + conn.name + ' token first.'); return; }
-      connectorStore[conn.id] = { enabled: true, token, baseUrl: cfg.baseUrl || '' };
-      saveConnectorStore();
-      renderSettings();
-      toast(conn.name + ' connected. Use Test connection to verify the token.', 'success');
-    };
-    box.querySelector('[data-test]').onclick = async () => {
-      const token = tokenInput.value.trim();
-      if (!token) { toast('Paste a token first, then test.'); return; }
-      resultEl.textContent = 'Testing…';
-      const res = await api.connectorTest({ id: conn.id, token, baseUrl: cfg.baseUrl || '' })
-        .catch((e) => ({ ok: false, error: String(e) }));
-      resultEl.textContent = res.ok ? res.message : res.error;
-      toast(res.ok ? res.message : res.error, res.ok ? 'success' : 'error');
-    };
-    const disconnect = box.querySelector('[data-disconnect]');
-    if (disconnect) disconnect.onclick = () => {
-      delete connectorStore[conn.id];
-      saveConnectorStore();
-      renderSettings();
-      toast(conn.name + ' disconnected. Token removed from this computer.', 'success');
-    };
-    box.querySelector('[data-get-token]').onclick = () => api.openExternal(conn.tokenUrl);
-    card.appendChild(box);
+    box.appendChild(switchRow('Enabled', 'Built-in connector — no account needed. This is the same toggle as in the rest of Settings.',
+      settings[conn.setting], (v) => {
+        const patch = {};
+        patch[conn.setting] = v;
+        if (conn.setting === 'webSearchDefault') webOn = v;
+        update(patch);
+        renderToggles();
+        renderSettings();
+      }));
+    body.appendChild(box);
+    return;
   }
-  renderRobloxPreset(card);
-  renderFilesystemPreset(card);
-  renderMcpServers(card);
-  const google = document.createElement('div');
-  google.className = 'provider-box';
-  google.innerHTML = '<div class="provider-head">' + icon('globe', 18) + '<b>Google Drive, Gmail & Calendar</b><span class="badge">Via custom MCP</span></div>' +
-    '<p class="model-blurb">These need Google OAuth app credentials, which MindLoom does not have — so there is no fake Connect button. ' +
-    'If you run a Google MCP server yourself, add it below as a custom MCP server and its tools will appear in Agent mode.</p>';
-  card.appendChild(google);
-  grid.appendChild(card);
+  if (entry.kind === 'google') { buildGoogleDetail(body, entry); return; }
+  if (entry.kind === 'token') { buildTokenDetail(body, entry); return; }
+  if (entry.kind === 'mcp-preset' && entry.refId === 'roblox-studio') { renderRobloxPreset(body); return; }
+  if (entry.kind === 'mcp-preset' && entry.refId === 'mcp-filesystem') { renderFilesystemPreset(body); return; }
+  if (entry.kind === 'custom-mcp') {
+    const holder = document.createElement('div');
+    renderMcpServers(holder, entry.refId);
+    body.appendChild(holder);
+    return;
+  }
+}
+function buildTokenDetail(body, entry) {
+  const conn = TOKEN_CONNECTORS.find((c) => c.id === entry.refId);
+  const cfg = connectorStore[conn.id] || { enabled: false, token: '', baseUrl: '', account: '' };
+  const steps = conn.id === 'discord'
+    ? ['Open the Discord Developer Portal (link below) and create an application, then a Bot.',
+       'Copy the bot token and paste it below.',
+       'Invite the bot to your server with View Channel, Read Message History and Send Messages permission.',
+       'Press Connect, then Test connection.']
+    : ['Open the token page (link below) and create a token with the permissions listed here.',
+       'Paste the token below and press Connect.',
+       'Press Test connection to verify — MindLoom only calls it connected after the service answers.'];
+  const box = document.createElement('div');
+  box.innerHTML =
+    '<p class="model-blurb"></p>' +
+    detailSection('How to connect', steps) +
+    detailSection('Permissions', conn.permissions || []) +
+    detailTools(conn.tools) +
+    '<div class="field"><label></label><div class="key-row">' +
+    '<input type="password" data-token autocomplete="off" placeholder="Paste your token — stored only on this computer">' +
+    '<button class="ghost-btn" data-show type="button">Show</button></div></div>' +
+    '<div class="onboard-actions">' +
+    '<button class="primary-btn" data-connect type="button">' + (cfg.token ? 'Save token' : 'Connect') + '</button>' +
+    '<button class="ghost-btn" data-test type="button">Test connection</button>' +
+    (cfg.token ? '<button class="ghost-btn danger" data-disconnect type="button">Disconnect</button>' : '') +
+    '<button class="ghost-btn" data-get-token type="button">Get a token</button></div>' +
+    '<div class="hint" data-result></div>';
+  box.querySelector('.model-blurb').textContent = conn.blurb;
+  box.querySelector('.field label').textContent = conn.tokenLabel;
+  const tokenInput = box.querySelector('[data-token]');
+  tokenInput.value = cfg.token || '';
+  const resultEl = box.querySelector('[data-result]');
+  if (cfg.account) resultEl.textContent = 'Connected as ' + cfg.account + '.';
+  box.querySelector('[data-show]').onclick = (e) => {
+    const showing = tokenInput.type === 'text';
+    tokenInput.type = showing ? 'password' : 'text';
+    e.target.textContent = showing ? 'Show' : 'Hide';
+  };
+  box.querySelector('[data-connect]').onclick = () => {
+    const token = tokenInput.value.trim();
+    if (!token) { toast('Paste a ' + conn.name + ' token first.'); return; }
+    connectorStore[conn.id] = { enabled: true, token, baseUrl: cfg.baseUrl || '', account: cfg.account || '' };
+    saveConnectorStore();
+    renderSettings();
+    toast(conn.name + ' token saved. Use Test connection to verify it.', 'success');
+  };
+  box.querySelector('[data-test]').onclick = async () => {
+    const token = tokenInput.value.trim();
+    if (!token) { toast('Paste a token first, then test.'); return; }
+    resultEl.textContent = 'Testing…';
+    const res = await api.connectorTest({ id: conn.id, token, baseUrl: cfg.baseUrl || '' })
+      .catch((e) => ({ ok: false, error: String(e) }));
+    if (res.ok) {
+      connectorStore[conn.id] = { enabled: true, token, baseUrl: cfg.baseUrl || '', account: res.account || cfg.account || '' };
+      saveConnectorStore();
+      resultEl.textContent = res.message;
+      toast(res.message, 'success');
+      renderSettings();
+    } else {
+      resultEl.textContent = res.error;
+      toast(res.error, 'error');
+    }
+  };
+  const disconnect = box.querySelector('[data-disconnect]');
+  if (disconnect) disconnect.onclick = () => {
+    delete connectorStore[conn.id];
+    saveConnectorStore();
+    renderSettings();
+    toast(conn.name + ' disconnected. Token removed from this computer.', 'success');
+  };
+  box.querySelector('[data-get-token]').onclick = () => api.openExternal(conn.tokenUrl);
+  body.appendChild(box);
+}
+function buildGoogleDetail(body, entry) {
+  const svc = googleServiceById(entry.refId);
+  const cfg = googleStore[svc.id] || { enabled: false, clientId: '', clientSecret: '', accessToken: '', refreshToken: '', expiresAt: 0, account: '' };
+  const connected = !!(cfg.refreshToken && cfg.clientId);
+  const box = document.createElement('div');
+  box.innerHTML =
+    '<p class="model-blurb">Google needs your own free Google Cloud OAuth client — MindLoom has no Google credentials of its own, ' +
+    'so nothing is faked: you sign in with Google in your browser and tokens stay on this computer.</p>' +
+    detailSection('One-time setup (about 5 minutes)', GOOGLE_SETUP_STEPS) +
+    detailSection('Permissions MindLoom will ask Google for', svc.permissions) +
+    detailTools(svc.tools) +
+    '<div class="field"><label>Google Cloud Client ID</label>' +
+    '<input type="text" data-client-id spellcheck="false" placeholder="1234567890-abc.apps.googleusercontent.com"></div>' +
+    '<div class="field"><label>Client secret</label><div class="key-row">' +
+    '<input type="password" data-client-secret autocomplete="off" placeholder="Stored only on this computer">' +
+    '<button class="ghost-btn" data-show type="button">Show</button></div></div>' +
+    '<div class="onboard-actions">' +
+    '<button class="primary-btn" data-connect type="button">' + (connected ? 'Reconnect with Google' : 'Connect with Google') + '</button>' +
+    (connected ? '<button class="ghost-btn" data-test type="button">Test connection</button>' : '') +
+    (connected ? '<button class="ghost-btn danger" data-disconnect type="button">Disconnect</button>' : '') +
+    '<button class="ghost-btn" data-console type="button">Open Google Cloud Console</button></div>' +
+    '<div class="hint" data-result></div>';
+  const idInput = box.querySelector('[data-client-id]');
+  const secretInput = box.querySelector('[data-client-secret]');
+  idInput.value = cfg.clientId || '';
+  secretInput.value = cfg.clientSecret || '';
+  const resultEl = box.querySelector('[data-result]');
+  if (connected) resultEl.textContent = 'Connected' + (cfg.account ? ' as ' + cfg.account : '') + '. Tokens are stored only on this computer.';
+  box.querySelector('[data-show]').onclick = (e) => {
+    const showing = secretInput.type === 'text';
+    secretInput.type = showing ? 'password' : 'text';
+    e.target.textContent = showing ? 'Show' : 'Hide';
+  };
+  box.querySelector('[data-console]').onclick = () => api.openExternal('https://console.cloud.google.com/apis/credentials');
+  box.querySelector('[data-connect]').onclick = async (e) => {
+    const clientId = idInput.value.trim();
+    const clientSecret = secretInput.value.trim();
+    if (!clientId || !clientSecret) {
+      toast('Paste your Google Cloud Client ID and Client secret first — setup steps are above.', 'error');
+      return;
+    }
+    e.target.disabled = true;
+    resultEl.textContent = 'Opening Google sign-in in your browser… approve there, then come back. Waiting for Google…';
+    const res = await api.googleConnect({ serviceId: svc.id, clientId, clientSecret })
+      .catch((err) => ({ ok: false, error: String(err) }));
+    e.target.disabled = false;
+    if (res.ok) {
+      googleStore[svc.id] = {
+        enabled: true, clientId: res.clientId, clientSecret: res.clientSecret,
+        accessToken: res.accessToken, refreshToken: res.refreshToken,
+        expiresAt: res.expiresAt, account: res.account || ''
+      };
+      saveGoogleStore();
+      resultEl.textContent = 'Connected' + (res.account ? ' as ' + res.account : '') + '.';
+      toast(svc.name + ' connected' + (res.account ? ' as ' + res.account : '') + '.', 'success');
+      renderSettings();
+    } else {
+      resultEl.textContent = res.error || 'Google connection failed.';
+      toast(res.error || 'Google connection failed.', 'error');
+    }
+  };
+  const testBtn = box.querySelector('[data-test]');
+  if (testBtn) testBtn.onclick = async () => {
+    resultEl.textContent = 'Testing…';
+    const res = await api.googleTest({ serviceId: svc.id, cfg: googleStore[svc.id] })
+      .catch((err) => ({ ok: false, error: String(err) }));
+    if (res.tokens) {
+      googleStore[svc.id] = { ...googleStore[svc.id], ...res.tokens };
+      if (res.account) googleStore[svc.id].account = res.account;
+      saveGoogleStore();
+    }
+    resultEl.textContent = res.ok ? res.message : res.error;
+    toast(res.ok ? res.message : res.error, res.ok ? 'success' : 'error');
+    if (res.ok) renderSettings();
+  };
+  const disconnect = box.querySelector('[data-disconnect]');
+  if (disconnect) disconnect.onclick = () => {
+    const keep = { clientId: cfg.clientId, clientSecret: cfg.clientSecret };
+    googleStore[svc.id] = { enabled: false, ...keep, accessToken: '', refreshToken: '', expiresAt: 0, account: '' };
+    saveGoogleStore();
+    renderSettings();
+    toast(svc.name + ' disconnected. Tokens removed from this computer (client ID/secret kept for easy reconnect).', 'success');
+  };
+  body.appendChild(box);
 }
 // Roblox Studio one-click preset.
 function renderRobloxPreset(card) {
@@ -3099,13 +4407,13 @@ function renderFilesystemPreset(card) {
   card.appendChild(box);
 }
 // Custom MCP servers list + editor.
-function renderMcpServers(card) {
+function renderMcpServers(card, onlyServerId) {
   const head = document.createElement('div');
   head.className = 'field';
   head.innerHTML = '<label>Custom MCP servers</label>' +
     '<div class="hint">Model Context Protocol servers you add yourself (stdio command or HTTP URL). Their tools appear in Agent mode, namespaced by server. Confirm-every-call is on by default for custom servers.</div>';
   card.appendChild(head);
-  for (const server of mcpServers.filter((s) => !s.preset)) {
+  for (const server of mcpServers.filter((s) => !s.preset && (!onlyServerId || s.id === onlyServerId))) {
     const box = document.createElement('div');
     box.className = 'provider-box' + (server.enabled ? ' active' : '');
     const tools = mcpToolsCache[server.id];
@@ -3163,6 +4471,7 @@ function renderMcpServers(card) {
     box.appendChild(confirmRow);
     card.appendChild(box);
   }
+  if (onlyServerId) return;
   const addRow = document.createElement('div');
   addRow.className = 'onboard-actions';
   addRow.innerHTML = '<button class="primary-btn" type="button">' + icon('plus', 16) + 'Add custom MCP server</button>';
@@ -3253,8 +4562,17 @@ async function init() {
   renderChatList();
   renderAgentBar();
   renderProviderPicker();
-  if (chats.length) activeChatId = sortedChats()[0].id;
+  tabStore = pruneTabs(tabStore, chats.map((c) => c.id));
+  const restoredTab = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
+  if (restoredTab) activeChatId = restoredTab.chatId;
+  else if (chats.length) {
+    activeChatId = sortedChats()[0].id;
+    tabStore = openTabOp(tabStore, activeChatId, uid);
+  }
+  saveTabStore();
+  renderChatList();
   renderMessages();
+  renderActiveSkills();
   renderStatusPill();
   try {
     appInfo = await api.info();
@@ -3272,7 +4590,7 @@ window.__mindloom = {
     ollama: ollama.state, models: installedNames(), currentModel, chats: chats.length, settings,
     agentMode, memories: memories.length, projects: projects.length,
     mcpServers: mcpServers.map((s) => s.name), browserOpen: browserPanelOpen,
-    artifactOpen: !!artifactPanel
+    artifactOpen: !!artifactPanel, tabs: tabStore.tabs.length, activeChatId
   }),
   send: (text) => { $('#composer-input').value = text; return sendMessage(); },
   showView,
@@ -3284,6 +4602,13 @@ window.__mindloom = {
   addMcpServer: (server) => { mcpServers.push(server); saveMcpServers(); },
   addProject: (proj) => { projects.push(proj); saveProjects(); renderProjects(); renderChatList(); },
   newChatInProject,
-  toolNames: async () => (await collectToolDefinitions()).map((d) => d.function.name)
+  toolNames: async () => (await collectToolDefinitions()).map((d) => d.function.name),
+  tabs: () => JSON.parse(JSON.stringify(tabStore)),
+  skills: () => ({ store: JSON.parse(JSON.stringify(skillsStore)), active: chatSkillIds(activeChat()) }),
+  builtin: () => ({ store: JSON.parse(JSON.stringify(builtinStore)), probe: builtinProbe }),
+  openSettingsSection: (id) => { settingsSection = id; showView('settings'); },
+  openConnector: (entryId) => openConnectorDetail(entryId, updateSettings),
+  connectorEntries: () => connectorEntries().map((e) => e.id),
+  resetBuiltinProbe: () => { builtinProbe = null; builtinCacheChecked = false; }
 };
 init();
