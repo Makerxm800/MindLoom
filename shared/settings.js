@@ -18,6 +18,7 @@
     temperature: 0.7,
     numCtx: 8192,
     thinkDefault: true,
+    effort: 'balanced',
     webSearchDefault: false,
     defaultModel: 'qwen3-vl:4b',
     ollamaHost: 'http://localhost:11434',
@@ -74,6 +75,7 @@
     s.temperature = clampNum(raw.temperature, 0, 2, d.temperature);
     s.numCtx = Math.round(clampNum(raw.numCtx, 512, 262144, d.numCtx));
     s.thinkDefault = typeof raw.thinkDefault === 'boolean' ? raw.thinkDefault : d.thinkDefault;
+    s.effort = ['fast','balanced','deep'].includes(raw.effort) ? raw.effort : d.effort;
     s.webSearchDefault = typeof raw.webSearchDefault === 'boolean' ? raw.webSearchDefault : d.webSearchDefault;
     s.defaultModel = str(raw.defaultModel, d.defaultModel, 120).trim() || d.defaultModel;
     s.ollamaHost = str(raw.ollamaHost, d.ollamaHost, 300).trim().replace(/\/+$/, '') || d.ollamaHost;
@@ -157,6 +159,7 @@
         artifacts: Array.isArray(c.artifacts) ? c.artifacts.slice(0, 100) : [],
         title: typeof c.title === 'string' && c.title.trim() ? c.title.slice(0, 120) : 'New chat',
         pinned: c.pinned === true,
+        effort: ['fast','balanced','deep'].includes(c.effort) ? c.effort : '',
         skillIds: Array.isArray(c.skillIds)
           ? [...new Set(c.skillIds.filter((x) => typeof x === 'string' && /^[a-z0-9_-]+$/i.test(x)))].slice(0, 8) : [],
         createdAt: Number(c.createdAt) || Date.now(),
