@@ -819,3 +819,87 @@ test('settings centre: sections, card mapping, search ranking', () => {
   assert.deepStrictEqual(settingsCentre.searchSettings(index, ''), []);
   assert.deepStrictEqual(settingsCentre.searchSettings(index, 'zzzz'), []);
 });
+
+const caps = require('../shared/capabilities');
+test('capabilities: ollama /api/show normalization', () => {
+  assert.deepStrictEqual(caps.normalizeOllamaCaps(['completion','vision','thinking','tools']),
+    { vision:true, thinking:true, tools:true, code:false, known:true, source:'ollama-show' });
+  assert.strictEqual(caps.normalizeOllamaCaps(['completion']).vision, false);
+  assert.strictEqual(caps.normalizeOllamaCaps(null), null);
+});
+test('capabilities: provider model heuristics + unknown', () => {
+  assert.strictEqual(caps.providerModelCaps('anthropic','claude-sonnet-4-5').vision, true);
+  assert.strictEqual(caps.providerModelCaps('groq','llama-3.3-70b-versatile').thinking, false);
+  assert.strictEqual(caps.providerModelCaps('groq','llama-3.3-70b-versatile').tools, true);
+  assert.strictEqual(caps.providerModelCaps('deepseek','deepseek-reasoner').thinking, true);
+  assert.strictEqual(caps.providerModelCaps('openai','gpt-4o-mini').vision, true);
+  assert.strictEqual(caps.providerModelCaps('custom','some-random-model').vision, null);
+  assert.strictEqual(caps.providerModelCaps('lmstudio','').known, false);
+});
+test('capabilities: feature gates disable unsupported, app features stay on', () => {
+  const g = caps.featureGates({ vision:false, thinking:false, tools:false, known:true }, 'Phi-4');
+  assert.strictEqual(g.thinking.enabled, false);
+  assert.match(g.vision.reason, /Phi-4 does not support image/);
+  assert.strictEqual(g.tools.enabled, false);
+  assert.strictEqual(g.webSearch.enabled, true);
+  assert.strictEqual(g.createImage.enabled, true);
+  const u = caps.featureGates({ vision:null, thinking:null, tools:null, known:false }, 'Custom');
+  assert.strictEqual(u.thinking.enabled, true);
+  assert.strictEqual(u.thinking.unknown, true);
+});
+test('capabilities: strip images only when vision known-unsupported', () => {
+  const msgs=[{role:'user',content:'hi',images:['abc']},{role:'user',content:'',images:['x']}];
+  const out=caps.stripImagesIfNoVision(msgs,{vision:false});
+  assert.ok(!out[0].images && out[0].content==='hi');
+  assert.match(out[1].content,/cannot see images/);
+  assert.strictEqual(caps.stripImagesIfNoVision(msgs,{vision:true}), msgs);
+  assert.strictEqual(caps.stripImagesIfNoVision(msgs,{vision:null}), msgs);
+});
+
+const effort = require('../shared/effort');
+test('effort: only thinking models support it', () => {
+  assert.strictEqual(effort.effortSupport({thinking:true},'ollama','qwen3-vl:4b','Qwen3-VL').enabled, true);
+  const no = effort.effortSupport({thinking:false},'ollama','phi4:14b','Phi-4');
+  assert.strictEqual(no.enabled, false);
+  assert.match(no.reason, /no thinking/);
+});
+test('effort: real params per provider/level', () => {
+  const s={temperature:0.7,numCtx:8192};
+  assert.strictEqual(effort.effortParams('fast','ollama',s).think, false);
+  assert.strictEqual(effort.effortParams('fast','ollama',s).ollamaOptions.num_predict, 512);
+  assert.strictEqual(effort.effortParams('deep','ollama',s).ollamaOptions.num_predict, 4096);
+  assert.strictEqual(effort.effortParams('deep','ollama',s).ollamaOptions.num_ctx, 16384);
+  assert.strictEqual(effort.effortParams('deep','anthropic',s).providerExtra.reasoning_effort, 'high');
+  assert.strictEqual(effort.effortParams('fast','openai',s).providerExtra.reasoning_effort, 'low');
+  assert.strictEqual(effort.effortParams('balanced','builtin',s).builtin.maxTokens, 1024);
+  assert.strictEqual(effort.validEffort('bogus'), 'balanced');
+});
+test('effort: history trim keeps system + recent', () => {
+  const msgs=[{role:'system',content:'s'},...Array.from({length:50},(_,i)=>({role:'user',content:String(i)}))];
+  const out=effort.trimHistory(msgs,12);
+  assert.strictEqual(out.length,12);
+  assert.strictEqual(out[0].role,'system');
+  assert.strictEqual(out[out.length-1].content,'49');
+});
+const dl = require('../shared/download-plan');
+test('download plan: ollama states', () => {
+  assert.strictEqual(dl.ollamaDownloadPlan({state:'connected',version:'0.12.7'}).action,'download');
+  assert.strictEqual(dl.ollamaDownloadPlan({state:'connected',version:'0.5.0'}).action,'update-ollama');
+  assert.strictEqual(dl.ollamaDownloadPlan({state:'down',autoStart:'not-found'}).action,'install-ollama');
+  assert.strictEqual(dl.ollamaDownloadPlan({state:'down'}).action,'start-ollama');
+  assert.strictEqual(dl.ollamaDownloadPlan({state:'checking'}).action,'wait');
+  assert.match(dl.ollamaDownloadPlan({state:'down',autoStart:'not-found'}).primary,/Get Ollama first/);
+});
+test('download plan: builtin f32 fallback, no dead end', () => {
+  assert.strictEqual(dl.builtinDownloadPlan({ok:false,reason:'no-f16'},'Qwen3 4B').canDownload,true);
+  assert.strictEqual(dl.builtinVariant('Qwen3-4B-q4f16_1-MLC',{ok:false,reason:'no-f16'}).modelId,'Qwen3-4B-q4f32_1-MLC');
+  assert.strictEqual(dl.builtinVariant('Qwen3-4B-q4f16_1-MLC',{ok:true}).fallback,false);
+  assert.strictEqual(dl.builtinDownloadPlan({ok:false,reason:'no-webgpu'}).action,'use-ollama');
+  assert.strictEqual(dl.builtinDownloadPlan({ok:true}).action,'download');
+});
+test('download plan: friendly errors', () => {
+  assert.match(dl.friendlyDownloadError(new Error('fetch failed') ),/no internet/);
+  assert.match(dl.friendlyDownloadError(new Error('ENOSPC no space') ),/disk space/);
+  assert.match(dl.friendlyDownloadError(new Error('HTTP 404 manifest') ),/not found/);
+  assert.match(dl.friendlyDownloadError(new Error('cancelled') ),/cancelled/);
+});
