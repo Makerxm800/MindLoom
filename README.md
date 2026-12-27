@@ -53,7 +53,7 @@ Download more free models that run **inside MindLoom** — no Ollama or any othe
 - **Hermes 3 Llama 8B** — the built-in model that supports Agent tools
 - **DeepSeek-R1 7B** — reasoning specialist
 
-Download with progress, cancel, delete, use, or make one your default AI. Switch any time with the **Provider** picker at the top (**MindLoom Built-in**). Built-in models need WebGPU; if your GPU has no shader-f16, MindLoom automatically downloads the f32 version instead, and if WebGPU is missing entirely it switches you to the Ollama AI — no dead warning screens. The **Download MindLoom AI** button checks prerequisites first (starts Ollama if installed, guides the one-time install/update if needed), then downloads with progress and plain-words retry on errors.
+Download with progress, cancel, delete, use, or make one your default AI. The **Downloaded on this PC** section at the top of the Models page lists every model on your computer — all Ollama models (even ones you pulled yourself that are not in the catalog) and built-in models — with size and a **Delete** button that frees the space and safely switches your default/in-use model to another downloaded one. Switch any time with the **Provider** picker at the top (**MindLoom Built-in**). Built-in models need WebGPU; if your GPU has no shader-f16, MindLoom automatically downloads the f32 version instead, and if WebGPU is missing entirely it switches you to the Ollama AI — no dead warning screens. The **Download MindLoom AI** button checks prerequisites first (starts Ollama if installed, guides the one-time install/update if needed), then downloads with progress and plain-words retry on errors.
 
 ## What it can do
 
