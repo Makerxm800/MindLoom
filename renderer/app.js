@@ -25,6 +25,7 @@ const { SETTINGS_SECTIONS, sectionForCard, sectionById, searchSettings } = windo
 const { capsFromList, normalizeOllamaCaps, providerModelCaps, featureGates, stripImagesIfNoVision } = window.WAF;
 const { EFFORT_LEVELS, EFFORT_LABELS, validEffort, effortSupport, effortParams, trimHistory } = window.WAF;
 const { ollamaDownloadPlan, builtinVariant, builtinDownloadPlan, friendlyDownloadError } = window.WAF;
+const { sameModelName, planOllamaDelete, planBuiltinDelete, totalDownloadedBytes, friendlyDeleteError } = window.WAF;
 const icon = window.ICONS.icon;
 const api = window.mindloom;
 
@@ -79,6 +80,7 @@ let webOn = settings.webSearchDefault;
 let imageMode = false;
 let streaming = null; // {id, chatId, msgEl, thinkingEl, textEl, msg}
 let pulls = {}; // model -> {id, status, completed, total, error}
+const deletingModels = new Set(); // 'ollama:<name>' | 'builtin:<id>' — blocks double-delete
 let appInfo = { version: '1.0.0', platform: '', portable: false };
 let recognition = null;
 let speakingBtn = null;
@@ -939,6 +941,152 @@ api.onPullEvent(async (ev) => {
   }
 });
 
+// ---------- deleting downloaded models ----------
+// Every local model is deletable from "Downloaded on this PC": all Ollama
+// models from /api/tags (catalog or not) and built-in models (f16 + f32).
+function deleteBlockReason(kind, id) {
+  if (deletingModels.has(kind + ':' + id)) return 'That model is already being deleted.';
+  if (kind === 'ollama') {
+    if (pulls[id] && !pulls[id].error) return 'That model is downloading right now — cancel the download first, then delete it.';
+    if (streaming && streaming.runProvider === 'ollama' && sameModelName(streaming.runModel, id)) {
+      return 'That model is answering right now — stop the reply or wait for it to finish, then delete it.';
+    }
+  } else {
+    if (builtinIsBusy(builtinDownloads[id])) return 'That model is downloading right now — cancel the download first, then delete it.';
+    if (streaming && streaming.runProvider === 'builtin' && streaming.runModel === id) {
+      return 'That model is answering right now — stop the reply or wait for it to finish, then delete it.';
+    }
+  }
+  return '';
+}
+function useOllamaModel(m, makeDefault) {
+  const entry = catalogEntry(m.name);
+  currentModel = m.name;
+  localStorage.setItem(LS_MODEL, m.name);
+  if (makeDefault) { settings.defaultModel = m.name; saveSettings(); }
+  if (activeProvider().id !== 'ollama') setActiveProvider('ollama');
+  onSelectionChanged(true);
+  refreshCaps(m.name);
+  renderModels();
+  toast(makeDefault
+    ? (entry ? entry.label : m.name) + ' is now your default AI.'
+    : 'Now using ' + (entry ? entry.label : m.name) + '.', 'success');
+  if (!makeDefault) showView('chat');
+}
+function deleteOllamaModel(m) {
+  const blocked = deleteBlockReason('ollama', m.name);
+  if (blocked) { toast(blocked, 'error'); return; }
+  const entry = catalogEntry(m.name);
+  const label = entry ? entry.label : m.name;
+  const plan = planOllamaDelete({ models: ollama.models, deleted: m.name,
+    currentModel, defaultModel: settings.defaultModel, fallbackDefault: DEFAULT_MODEL });
+  const note = plan.noneLeft
+    ? ' It is your only downloaded Ollama model — afterwards MindLoom will offer the free one-click download again.'
+    : (plan.wasCurrent || plan.wasDefault)
+      ? ' MindLoom will switch to ' + plan.replacement + ' instead, so nothing breaks.'
+      : '';
+  showModal({
+    title: 'Delete ' + label + '?',
+    body: 'This removes ' + m.name + ' from your computer and frees ' + formatBytes(m.size) +
+      '. You can download it again free any time.' + note,
+    confirmText: 'Delete model', danger: true,
+    onConfirm: async () => {
+      const key = 'ollama:' + m.name;
+      deletingModels.add(key);
+      if (!$('#view-models').hidden) renderModels();
+      try {
+        const res = await api.ollamaDelete(settings.ollamaHost, m.name);
+        if (!res || !res.ok) throw new Error((res && res.error) || 'unknown error');
+        const after = planOllamaDelete({ models: ollama.models, deleted: m.name,
+          currentModel, defaultModel: settings.defaultModel, fallbackDefault: DEFAULT_MODEL });
+        currentModel = after.currentModel;
+        settings.defaultModel = after.defaultModel;
+        localStorage.setItem(LS_MODEL, currentModel);
+        saveSettings();
+        for (const name of Object.keys(capsCache)) if (sameModelName(name, m.name)) delete capsCache[name];
+        await refreshStatus();
+        onSelectionChanged(false);
+        toast(label + ' deleted — freed ' + formatBytes(m.size) + '.' +
+          (after.noneLeft ? ' No Ollama model left: download MindLoom AI free when you are ready.'
+            : after.wasCurrent || after.wasDefault ? ' Now using ' + after.replacement + '.' : ''), 'success');
+      } catch (err) {
+        toast(friendlyDeleteError(err, label), 'error');
+        await refreshStatus().catch(() => {});
+      } finally {
+        deletingModels.delete(key);
+        if (!$('#view-models').hidden) renderModels();
+      }
+    }
+  });
+}
+function renderDownloadedModels() {
+  const box = $('#downloaded-models');
+  if (!box) return;
+  box.innerHTML = '';
+  const builtinDownloaded = BUILTIN_MODELS.filter((m) => builtinStore.downloaded.includes(m.id));
+  const total = totalDownloadedBytes(ollama.models, builtinDownloaded);
+  const count = ollama.models.length + builtinDownloaded.length;
+  const summary = document.createElement('div');
+  summary.className = 'card';
+  summary.innerHTML = '<b></b><p class="model-blurb" style="margin:4px 0 0"></p>';
+  summary.querySelector('b').textContent = count
+    ? count + (count === 1 ? ' model' : ' models') + ' · about ' + formatBytes(total) + ' on this computer'
+    : 'No models downloaded yet';
+  summary.querySelector('p').textContent = ollama.state === 'connected'
+    ? 'Every model on this PC is listed here — Ollama and built-in. Delete frees the space; you can download again free any time.'
+    : 'Ollama is not running, so its models cannot be listed right now. Built-in models below can still be deleted. Start Ollama (or press Check again on the Ollama section) to manage Ollama models.';
+  box.appendChild(summary);
+  if (!count) {
+    const empty = document.createElement('div');
+    empty.className = 'card';
+    empty.innerHTML = '<p class="model-blurb" style="margin:0">Download the default AI below and it will show up here.</p>';
+    box.appendChild(empty);
+    return;
+  }
+  const mkCard = (datasetKey, title, name, meta, badges, onUse, onDefault, onDelete, deleteTitle) => {
+    const card = document.createElement('div');
+    card.className = 'model-card';
+    card.dataset.downloadedModel = datasetKey;
+    card.innerHTML = '<div class="model-main"><div class="model-title"><span></span>' + badges + '</div>' +
+      '<div class="model-name"></div><div class="model-meta"></div></div>' +
+      '<div class="model-actions">' +
+      '<button class="primary-btn" data-use type="button">Use this AI</button>' +
+      '<button class="ghost-btn" data-default type="button">Make default</button>' +
+      '<button class="ghost-btn danger" data-delete type="button">' + icon('trash', 16) + 'Delete</button></div>';
+    card.querySelector('.model-title span').textContent = title;
+    card.querySelector('.model-name').textContent = name;
+    card.querySelector('.model-meta').textContent = meta;
+    card.querySelector('[data-use]').onclick = onUse;
+    card.querySelector('[data-default]').onclick = onDefault;
+    const del = card.querySelector('[data-delete]');
+    del.title = deleteTitle;
+    del.onclick = onDelete;
+    box.appendChild(card);
+  };
+  for (const m of ollama.models) {
+    const entry = catalogEntry(m.name);
+    const badges = '<span class="badge">Ollama</span>' +
+      (sameModelName(m.name, settings.defaultModel) ? '<span class="badge accent">Default AI</span>' : '') +
+      (sameModelName(m.name, currentModel) && activeProvider().id === 'ollama' ? '<span class="badge ok">In use</span>' : '') +
+      capsBadges(capsFor(m.name));
+    const meta = [formatBytes(m.size), m.parameterSize, m.quantization,
+      m.modifiedAt ? 'downloaded ' + new Date(m.modifiedAt).toLocaleDateString() : ''].filter(Boolean).join(' · ');
+    mkCard('ollama:' + m.name, entry ? entry.label : m.name, m.name, meta, badges,
+      () => useOllamaModel(m, false), () => useOllamaModel(m, true),
+      () => deleteOllamaModel(m), 'Delete ' + m.name + ' and free ' + formatBytes(m.size));
+  }
+  for (const m of builtinDownloaded) {
+    const badges = '<span class="badge">Built-in</span>' +
+      (builtinStore.isDefault && builtinStore.currentModel === m.id ? '<span class="badge accent">Default AI</span>' : '') +
+      (activeProvider().id === 'builtin' && builtinStore.currentModel === m.id ? '<span class="badge ok">In use</span>' : '') +
+      capsBadges(m.caps);
+    mkCard('builtin:' + m.id, m.label, m.id,
+      'About ' + m.sizeGB + ' GB · runs inside MindLoom (WebGPU)', badges,
+      () => useBuiltinModel(m.id, false), () => useBuiltinModel(m.id, true),
+      () => deleteBuiltinModel(m.id), 'Delete ' + m.label + ' and free about ' + m.sizeGB + ' GB');
+  }
+}
+
 // ---------- models page ----------
 function capsBadges(caps) {
   const labels = { vision: ['eye', 'Sees images'], thinking: ['brain', 'Deep thinking'], tools: ['tool', 'Tools'], code: ['code', 'Code'] };
@@ -946,6 +1094,7 @@ function capsBadges(caps) {
 }
 function renderModels() {
   renderBuiltinModels();
+  renderDownloadedModels();
   const statusBox = $('#models-status');
   const msPlan = ollamaDownloadPlan(ollama, 'Qwen3-VL 4B');
   if (ollama.state !== 'connected' || msPlan.action === 'update-ollama') {
@@ -968,10 +1117,10 @@ function renderModels() {
   for (const m of ollama.models) {
     const entry = catalogEntry(m.name);
     const card = document.createElement('div');
-    card.className = 'model-card' + (m.name === DEFAULT_MODEL ? ' default-card' : '');
+    card.className = 'model-card' + (sameModelName(m.name, settings.defaultModel) ? ' default-card' : '');
     card.innerHTML = '<div class="model-main"><div class="model-title"><span></span>' +
-      (m.name === DEFAULT_MODEL ? '<span class="badge accent">Default AI</span>' : '') +
-      (m.name === currentModel ? '<span class="badge ok">In use</span>' : '') + capsBadges(capsFor(m.name)) + '</div>' +
+      (sameModelName(m.name, settings.defaultModel) ? '<span class="badge accent">Default AI</span>' : '') +
+      (sameModelName(m.name, currentModel) ? '<span class="badge ok">In use</span>' : '') + capsBadges(capsFor(m.name)) + '</div>' +
       '<div class="model-name"></div><div class="model-meta"></div></div>' +
       '<div class="model-actions">' +
       '<button class="primary-btn" data-use type="button">Use this AI</button>' +
@@ -982,35 +1131,9 @@ function renderModels() {
     card.querySelector('.model-meta').textContent =
       [formatBytes(m.size), m.parameterSize, m.quantization,
        m.modifiedAt ? 'downloaded ' + new Date(m.modifiedAt).toLocaleDateString() : ''].filter(Boolean).join(' · ');
-    card.querySelector('[data-use]').onclick = () => {
-      currentModel = m.name;
-      localStorage.setItem(LS_MODEL, m.name);
-      if (activeProvider().id !== 'ollama') setActiveProvider('ollama');
-      onSelectionChanged(true);
-      refreshCaps(m.name);
-      renderModels();
-      toast('Now using ' + (entry ? entry.label : m.name) + '.', 'success');
-      showView('chat');
-    };
-    card.querySelector('[data-default]').onclick = () => {
-      settings.defaultModel = m.name;
-      currentModel = m.name;
-      localStorage.setItem(LS_MODEL, m.name);
-      saveSettings(); onSelectionChanged(true); renderModels();
-      toast((entry ? entry.label : m.name) + ' is now your default AI.', 'success');
-    };
-    card.querySelector('[data-delete]').onclick = () => {
-      showModal({
-        title: 'Delete ' + m.name + '?',
-        body: 'This removes the model from your computer and frees ' + formatBytes(m.size) + '. You can download it again free any time.',
-        confirmText: 'Delete model', danger: true,
-        onConfirm: async () => {
-          const res = await api.ollamaDelete(settings.ollamaHost, m.name);
-          if (res.ok) { toast(m.name + ' deleted.', 'success'); delete capsCache[m.name]; await refreshStatus(); }
-          else toast('Delete failed: ' + (res.error || 'unknown error'), 'error');
-        }
-      });
-    };
+    card.querySelector('[data-use]').onclick = () => useOllamaModel(m, false);
+    card.querySelector('[data-default]').onclick = () => useOllamaModel(m, true);
+    card.querySelector('[data-delete]').onclick = () => deleteOllamaModel(m);
     inst.appendChild(card);
   }
   // catalog
@@ -1048,6 +1171,14 @@ function renderModels() {
       b.className = entry.isDefault ? 'primary-btn' : 'ghost-btn'; b.type = 'button';
       b.innerHTML = icon('download', 16) + (pull && pull.error ? 'Retry download' : 'Download free');
       b.onclick = () => downloadMindLoomAi(entry.name, b);
+      actions.appendChild(b);
+    } else {
+      const local = ollama.models.find((m) => sameModelName(m.name, entry.name));
+      const b = document.createElement('button');
+      b.className = 'ghost-btn danger'; b.type = 'button';
+      b.innerHTML = icon('trash', 16) + 'Delete';
+      b.title = 'Delete ' + entry.name + ' from this computer';
+      b.onclick = () => deleteOllamaModel(local || { name: entry.name, size: Math.round(entry.sizeGB * 1e9) });
       actions.appendChild(b);
     }
     cat.appendChild(card);
@@ -1120,7 +1251,7 @@ function renderBuiltinModels() {
   if (!builtinCacheChecked) {
     builtinCacheChecked = true;
     refreshBuiltinDownloaded().then(() => {
-      if (!$('#view-models').hidden) renderBuiltinModels();
+      if (!$('#view-models').hidden) { renderBuiltinModels(); renderDownloadedModels(); }
       renderModelPicker();
     }).catch(() => {});
   }
@@ -1218,7 +1349,7 @@ async function downloadBuiltinModel(modelId) {
     }
   } finally {
     delete builtinCancelFlags[modelId];
-    if (!$('#view-models').hidden) renderBuiltinModels();
+    if (!$('#view-models').hidden) { renderBuiltinModels(); renderDownloadedModels(); }
     renderModelPicker();
   }
 }
@@ -1244,26 +1375,51 @@ function useBuiltinModel(modelId, makeDefault) {
 }
 function deleteBuiltinModel(modelId) {
   const m = builtinModelById(modelId);
+  const label = m ? m.label : modelId;
+  const blocked = deleteBlockReason('builtin', modelId);
+  if (blocked) { toast(blocked, 'error'); return; }
+  const plan = planBuiltinDelete({ downloaded: builtinStore.downloaded, deleted: modelId,
+    currentModel: builtinStore.currentModel, isDefault: builtinStore.isDefault });
+  const note = plan.noneLeft
+    ? ' It is your only built-in model — MindLoom will switch back to the Ollama AI.'
+    : plan.wasCurrent ? ' MindLoom will switch to another downloaded built-in model instead.' : '';
   showModal({
-    title: 'Delete ' + (m ? m.label : modelId) + '?',
+    title: 'Delete ' + label + '?',
     body: 'This removes the built-in model from this computer and frees about ' + (m ? m.sizeGB : '?') +
-      ' GB. You can download it again free any time.',
+      ' GB. You can download it again free any time.' + note,
     confirmText: 'Delete model', danger: true,
     onConfirm: async () => {
+      const key = 'builtin:' + modelId;
+      deletingModels.add(key);
       try {
-        await window.BuiltinEngine.deleteModel(modelId);
-        await window.BuiltinEngine.deleteModel(modelId.replace('q4f16_1', 'q4f32_1')).catch(() => {});
-        builtinStore.downloaded = builtinStore.downloaded.filter((id) => id !== modelId);
-        if (builtinStore.currentModel === modelId) {
-          builtinStore.currentModel = builtinStore.downloaded[0] || '';
-          if (!builtinStore.currentModel) builtinStore.isDefault = false;
+        // Delete BOTH variants: a no-shader-f16 PC downloads the f32 one.
+        const variantId = modelId.replace('q4f16_1', 'q4f32_1');
+        const errors = [];
+        for (const id of [modelId, variantId]) {
+          try { await window.BuiltinEngine.deleteModel(id); } catch (err) { errors.push(err); }
         }
+        const stillThere = await window.BuiltinEngine.hasModel(modelId).catch(() => false) ||
+          await window.BuiltinEngine.hasModel(variantId).catch(() => false);
+        if (stillThere) throw errors[0] || new Error('the model files are still in the cache');
+        const after = planBuiltinDelete({ downloaded: builtinStore.downloaded, deleted: modelId,
+          currentModel: builtinStore.currentModel, isDefault: builtinStore.isDefault });
+        builtinStore.downloaded = after.remaining;
+        builtinStore.currentModel = after.currentModel;
+        builtinStore.isDefault = after.isDefault;
         delete builtinDownloads[modelId];
         saveBuiltinStore();
-        renderBuiltinModels(); onSelectionChanged(true);
-        toast((m ? m.label : modelId) + ' deleted.', 'success');
+        if (after.noneLeft && activeProvider().id === 'builtin') setActiveProvider('ollama');
+        renderBuiltinModels(); renderDownloadedModels(); onSelectionChanged(false);
+        const repl = after.replacement ? builtinModelById(after.replacement) : null;
+        toast(label + ' deleted — freed about ' + (m ? m.sizeGB : '?') + ' GB.' +
+          (after.noneLeft ? ' No built-in model left: using the Ollama AI — download a model free when you are ready.'
+            : after.wasCurrent && repl ? ' Now using ' + repl.label + '.' : ''), 'success');
       } catch (err) {
-        toast('Delete failed: ' + String(err && err.message || err), 'error');
+        toast(friendlyDeleteError(err, label), 'error');
+        await refreshBuiltinDownloaded().catch(() => {});
+        renderBuiltinModels(); renderDownloadedModels();
+      } finally {
+        deletingModels.delete(key);
       }
     }
   });
@@ -1715,6 +1871,7 @@ async function runAssistant(chat) {
       streaming = {
         id, chat, msg: assistantMsg, msgEl, typing, thinkingBox: null, activityBox,
         textEl: msgEl.querySelector('.msg-text'),
+        runProvider: runProv.id, runModel: runSel.model,
         toolCalls: [], resolveRound: resolve
       };
       const prov = runProv;
