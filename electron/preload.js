@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('mindloom', {
   ollamaDelete: (host, model) => ipcRenderer.invoke('ollama:delete', { host, model }),
   ollamaPull: (id, host, model) => ipcRenderer.invoke('ollama:pull', { id, host, model }),
   ollamaPullCancel: (id) => ipcRenderer.invoke('ollama:pull-cancel', id),
+  ollamaWarmup: (host, model, keepAlive) => ipcRenderer.invoke('ollama:warmup', { host, model, keepAlive }),
   onPullEvent: (cb) => ipcRenderer.on('ollama:pull-event', (_e, payload) => cb(payload)),
   chatStart: (req) => ipcRenderer.invoke('chat:start', req),
   chatStop: (id) => ipcRenderer.invoke('chat:stop', id),

@@ -334,7 +334,7 @@ ipcMain.handle('ollama:pull', async (_e, { id, host, model }) => {
     });
     if (!res.ok || !res.body) {
       const t = await res.text().catch(() => '');
-      send('ollama:pull-event', { id, type: 'error', error: 'Download failed (HTTP ' + res.status + '). ' + t.slice(0, 300) });
+      send('ollama:pull-event', { id, type: 'error', error: 'HTTP ' + res.status + ' ' + t.slice(0, 300) });
       return { ok: false };
     }
     await readNdjson(res.body, (obj) => {
@@ -354,6 +354,15 @@ ipcMain.handle('ollama:pull', async (_e, { id, host, model }) => {
   } finally {
     activePulls.delete(id);
   }
+});
+ipcMain.handle('ollama:warmup', async (_e, { host, model, keepAlive }) => {
+  try {
+    const res = await fetchWithTimeout(cleanHost(host) + '/api/generate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, prompt: '', stream: false, keep_alive: keepAlive || '10m' })
+    }, 120000);
+    return { ok: res.ok };
+  } catch { return { ok: false }; }
 });
 ipcMain.handle('ollama:pull-cancel', (_e, id) => {
   const ctrl = activePulls.get(id);
@@ -591,7 +600,7 @@ ipcMain.handle('provider:test', async (_e, { baseUrl, apiKey, model, providerNam
   return modelsRes;
 });
 ipcMain.handle('provider:chat', async (_e, req) => {
-  const { id, baseUrl, apiKey, model, messages, temperature, providerName, tools } = req || {};
+  const { id, baseUrl, apiKey, model, messages, temperature, providerName, tools, extra } = req || {};
   const base = cleanBaseUrl(baseUrl);
   const ctrl = new AbortController();
   activeChats.set(id, ctrl);
@@ -604,6 +613,7 @@ ipcMain.handle('provider:chat', async (_e, req) => {
       headers: providerHeaders(base, apiKey),
       body: JSON.stringify({
         model, messages, stream: true, temperature: temperature ?? 0.7,
+        ...(extra && ['low','medium','high'].includes(extra.reasoning_effort) ? { reasoning_effort: extra.reasoning_effort } : {}),
         ...(tools && tools.length ? { tools, tool_choice: 'auto' } : {})
       }),
       signal: ctrl.signal
