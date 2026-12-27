@@ -903,3 +903,51 @@ test('download plan: friendly errors', () => {
   assert.match(dl.friendlyDownloadError(new Error('HTTP 404 manifest') ),/not found/);
   assert.match(dl.friendlyDownloadError(new Error('cancelled') ),/cancelled/);
 });
+
+const mdl = require('../shared/model-delete');
+test('model delete: same name with/without :latest', () => {
+  assert.strictEqual(mdl.sameModelName('llama3.2', 'llama3.2:latest'), true);
+  assert.strictEqual(mdl.sameModelName('llama3.2:3b', 'llama3.2:latest'), false);
+  assert.strictEqual(mdl.sameModelName('', 'x'), false);
+});
+test('model delete: ollama default/active reassigned to remaining model', () => {
+  const models = [{ name: 'qwen3-vl:4b', size: 3.3e9 }, { name: 'my-custom:7b', size: 4e9 }, { name: 'phi4:14b', size: 9e9 }];
+  // Delete the default+active: default setting is gone, fall to fallback default if present else first
+  let plan = mdl.planOllamaDelete({ models, deleted: 'my-custom:7b', currentModel: 'my-custom:7b', defaultModel: 'my-custom:7b', fallbackDefault: 'qwen3-vl:4b' });
+  assert.strictEqual(plan.wasCurrent, true);
+  assert.strictEqual(plan.wasDefault, true);
+  assert.strictEqual(plan.currentModel, 'qwen3-vl:4b');
+  assert.strictEqual(plan.defaultModel, 'qwen3-vl:4b');
+  assert.deepStrictEqual(plan.remaining, ['qwen3-vl:4b', 'phi4:14b']);
+  // Delete a non-default, non-active model: selection untouched
+  plan = mdl.planOllamaDelete({ models, deleted: 'phi4:14b', currentModel: 'qwen3-vl:4b', defaultModel: 'qwen3-vl:4b', fallbackDefault: 'qwen3-vl:4b' });
+  assert.strictEqual(plan.currentModel, 'qwen3-vl:4b');
+  assert.strictEqual(plan.defaultModel, 'qwen3-vl:4b');
+  // Delete active but not default: switch to the default
+  plan = mdl.planOllamaDelete({ models, deleted: 'phi4:14b', currentModel: 'phi4:14b', defaultModel: 'my-custom:7b', fallbackDefault: 'qwen3-vl:4b' });
+  assert.strictEqual(plan.currentModel, 'my-custom:7b');
+  assert.strictEqual(plan.defaultModel, 'my-custom:7b');
+});
+test('model delete: ollama last model falls back to not-downloaded default AI', () => {
+  const plan = mdl.planOllamaDelete({ models: [{ name: 'only:1b', size: 1e9 }], deleted: 'only:1b', currentModel: 'only:1b', defaultModel: 'only:1b', fallbackDefault: 'qwen3-vl:4b' });
+  assert.strictEqual(plan.noneLeft, true);
+  assert.strictEqual(plan.currentModel, 'qwen3-vl:4b');
+  assert.strictEqual(plan.defaultModel, 'qwen3-vl:4b');
+});
+test('model delete: builtin replacement + default transfer + none left', () => {
+  let plan = mdl.planBuiltinDelete({ downloaded: ['a-q4f16_1-MLC', 'b-q4f16_1-MLC'], deleted: 'a-q4f16_1-MLC', currentModel: 'a-q4f16_1-MLC', isDefault: true });
+  assert.strictEqual(plan.currentModel, 'b-q4f16_1-MLC');
+  assert.strictEqual(plan.isDefault, true);
+  plan = mdl.planBuiltinDelete({ downloaded: ['a-q4f16_1-MLC'], deleted: 'a-q4f16_1-MLC', currentModel: 'a-q4f16_1-MLC', isDefault: true });
+  assert.strictEqual(plan.noneLeft, true);
+  assert.strictEqual(plan.currentModel, '');
+  assert.strictEqual(plan.isDefault, false);
+  plan = mdl.planBuiltinDelete({ downloaded: ['a', 'b'], deleted: 'b', currentModel: 'a', isDefault: true });
+  assert.strictEqual(plan.currentModel, 'a');
+  assert.strictEqual(plan.isDefault, true);
+});
+test('model delete: total bytes + friendly errors', () => {
+  assert.strictEqual(mdl.totalDownloadedBytes([{ size: 3e9 }, { size: 1e9 }], [{ sizeGB: 2.6 }]), 6.6e9);
+  assert.match(mdl.friendlyDeleteError(new Error('fetch failed'), 'Phi-4'), /Ollama is not answering/);
+  assert.match(mdl.friendlyDeleteError(new Error('HTTP 404'), 'Phi-4'), /already be deleted/);
+});
