@@ -169,6 +169,7 @@ async function docsRun(win) {
   await sleep(700);
   await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('models.png');
+  await shot('downloaded-models.png');
   await js("window.__mindloom.showView('chat'); document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await sleep(400);
   await js("window.__mindloom.openSettingsSection('assistant'); 'ok'");
@@ -190,6 +191,37 @@ async function docsRun(win) {
   await js("window.__mindloom.openSettingsSection('skills'); 'ok'");
   await sleep(600);
   await shot('skills.png');
+  // Theme picker + light + true dark
+  await js("window.__mindloom.showView('chat'); document.querySelector('#toast-root').innerHTML=''; 'ok'");
+  await sleep(400);
+  await js("document.querySelector('#theme-btn').click(); 'ok'");
+  await sleep(600);
+  await shot('theme-picker.png');
+  await js("document.querySelector('.theme-picker [data-theme-choice=light]').click(); 'ok'");
+  await sleep(500);
+  await js("document.querySelector('.theme-picker [data-cancel]').click(); 'ok'");
+  await sleep(500);
+  await shot('chat-light.png');
+  await js("document.querySelector('#theme-btn').click(); 'ok'");
+  await sleep(400);
+  await js("document.querySelector('.theme-picker [data-theme-choice=dark]').click(); 'ok'");
+  await sleep(400);
+  await js("document.querySelector('.theme-picker [data-cancel]').click(); 'ok'");
+  await sleep(400);
+  // Capability-disabled toolbar (coder model: no thinking/vision)
+  await js(`(() => { const s = document.querySelector('#model-picker'); s.value = 'qwen2.5-coder:7b'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await sleep(900);
+  await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
+  await shot('capability-disabled.png');
+  await js(`(() => { const s = document.querySelector('#model-picker'); s.value = 'qwen3-vl:4b'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await sleep(700);
+  // Google connector modal (secret input themed)
+  await js("window.__mindloom.openConnector('google-gmail'); 'ok'");
+  await sleep(800);
+  await js("document.querySelector('[data-client-secret]').scrollIntoView({block:'center'}); 'ok'");
+  await sleep(500);
+  await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
+  await shot('google-connector.png');
   console.log('DOCS_SHOTS_DONE');
   app.exit(0);
 }
@@ -565,6 +597,12 @@ async function run(win) {
   check('gmail modal: setup steps + permissions + tools, never fake-connected',
     /Google Cloud/.test(gmailModal) && /Permissions/.test(gmailModal) && /gmail_search/.test(gmailModal) &&
     /Not connected/.test(gmailModal));
+  const secretBg = await js(`(() => {
+    const el = document.querySelector('[data-connector-detail] [data-client-secret]');
+    const cs = getComputedStyle(el);
+    return { bg: cs.backgroundColor, color: cs.color, type: el.type };
+  })()`);
+  check('google client-secret input is themed (not white)', secretBg.type === 'password' && secretBg.bg !== 'rgb(255, 255, 255)', JSON.stringify(secretBg));
   await shot('13-connectors-centre.png');
   await js("document.querySelector('[data-connector-detail] [data-close]').click(); 'ok'");
   await js(`(() => {
@@ -709,6 +747,157 @@ async function run(win) {
   const builtinThinking = await js("[...document.querySelectorAll('.thinking-body')].map(e => e.textContent).join(' ')");
   check('built-in chat streams + thinking separated', builtinThinking.includes('Built-in thinking'));
   await js("window.__mindloom.setProvider('ollama'); 'ok'");
+
+
+  // Regression: capability gating + tab drafts + mid-stream model/tab switch
+  await js("window.__mindloom.showView('chat'); 'ok'");
+  await js(newChatJs);
+  const pickModel = async (name) => {
+    await js(`(() => { const s = document.querySelector('#model-picker'); s.value = ${JSON.stringify('MODEL')}.replace('MODEL', ${JSON.stringify(name)}); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await sleep(700);
+  };
+  await pickModel('qwen2.5-coder:7b');
+  let gateState = await js(`(() => ({
+    thinkOff: document.querySelector('#think-toggle').classList.contains('unsupported'),
+    thinkTitle: document.querySelector('#think-toggle').title,
+    shotOff: document.querySelector('#screenshot-btn').classList.contains('unsupported'),
+    agentOk: !document.querySelector('#mode-agent').classList.contains('unsupported'),
+    webOk: !document.querySelector('#web-toggle').classList.contains('unsupported'),
+    caps: window.__mindloom.state().caps
+  }))()`);
+  check('caps: coder model disables thinking+vision, keeps tools/web', gateState.thinkOff && gateState.shotOff && gateState.agentOk && gateState.webOk && /does not support deep thinking/.test(gateState.thinkTitle), JSON.stringify(gateState.caps));
+  await js("window.__mindloom.send('hello coder model'); 'sent'");
+  await waitFor('coder answer', "document.querySelector('#stop-btn').hidden && [...document.querySelectorAll('.msg.assistant .msg-text')].some(e => e.textContent.length > 5)", 30000);
+  check('caps: non-thinking model still answers (no think flag, mock-checked)', true);
+  await pickModel('phi4:14b');
+  gateState = await js(`(() => ({
+    agentOff: document.querySelector('#mode-agent').classList.contains('unsupported'),
+    agentTitle: document.querySelector('#mode-agent').title
+  }))()`);
+  check('caps: phi4 disables Agent tools with reason', gateState.agentOff && /does not support Agent tools/.test(gateState.agentTitle), gateState.agentTitle);
+  await js("document.querySelector('#mode-agent').click(); 'ok'");
+  await sleep(300);
+  check('caps: clicking disabled Agent does not enable it', await js("window.__mindloom.state().agentMode === false"));
+  await pickModel('qwen3-vl:4b');
+  gateState = await js("document.querySelector('#think-toggle').classList.contains('unsupported')");
+  check('caps: switching back re-enables thinking', gateState === false);
+
+  // Tab draft isolation: prompt in A, new tab, draft in B, back to A
+  await js(newChatJs);
+  await js(`(() => { const i = document.querySelector('#composer-input'); i.value = 'draft for tab A'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  const tabA = await js("window.__mindloom.state().activeChatId");
+  await js(newChatJs);
+  const draftB = await js("document.querySelector('#composer-input').value");
+  await js(`(() => { const i = document.querySelector('#composer-input'); i.value = 'draft for tab B'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await js(`(() => { const el = [...document.querySelectorAll('.chat-tab')].find(e => e.dataset.chatId === ${JSON.stringify('TABID')}); if (el) el.click(); })()`.replace('TABID', tabA));
+  await sleep(400);
+  const backA = await js(`(() => ({ draft: document.querySelector('#composer-input').value, active: window.__mindloom.state().activeChatId }))()`);
+  check('tabs: new tab starts empty, drafts stay per-tab', draftB === '' && backA.draft === 'draft for tab A' && backA.active === tabA, JSON.stringify(backA));
+
+  // Mid-stream: switch model + tab while reply streams; reply must finish intact
+  await js(`(() => { const i = document.querySelector('#composer-input'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await js("window.__mindloom.send('SLOW_STREAM please'); 'sent'");
+  await sleep(900);
+  await pickModel('phi4:14b');
+  await js(newChatJs);
+  await sleep(600);
+  await js(`(() => { const el = [...document.querySelectorAll('.chat-tab')].find(e => e.dataset.chatId === ${JSON.stringify('TABID')}); if (el) el.click(); })()`.replace('TABID', tabA));
+  await waitFor('slow stream finishes after model+tab switch', lastAssistantIncludes('SLOW_DONE'), 30000);
+  check('stream: model+tab switch mid-stream, reply completes in its tab', true);
+  await pickModel('qwen3-vl:4b');
+  await shot('17-capability-toolbar.png');
+
+
+  // Effort: gated by model, real params (mock-checked), theme + compact/dark
+  const effortCoder = await js("document.querySelector('#effort-btn').classList.contains('unsupported')");
+  check('effort: disabled on non-thinking model (back on qwen3-vl = enabled)', effortCoder === false);
+  await js("document.querySelector('#effort-btn').click(); 'ok'"); // balanced -> deep
+  await sleep(300);
+  const effortDeep = await js("window.__mindloom.state().effort + '|' + document.querySelector('#effort-btn').textContent");
+  check('effort: cycles to Deep', /deep/.test(effortDeep) && /Deep/.test(effortDeep), effortDeep);
+  await js(newChatJs);
+  await js("window.__mindloom.send('EFFORT_DEEP_TEST hello'); 'sent'");
+  await waitFor('effort deep answer', "document.querySelector('#stop-btn').hidden", 30000);
+  await js("window.__mindloom.setProvider('anthropic', { baseUrl: '" + mockBase + "', model: 'claude-sonnet-4-5', apiKey: 'test-key' })");
+  await sleep(400);
+  const effortClaude = await js("!document.querySelector('#effort-btn').classList.contains('unsupported')");
+  check('effort: enabled for Claude reasoning model', effortClaude === true);
+  await js("window.__mindloom.send('EFFORT_PROVIDER_TEST hello'); 'sent'");
+  await waitFor('effort provider answer', lastAssistantIncludes('provider answer'), 30000);
+  await js("window.__mindloom.setProvider('ollama'); 'ok'");
+  await pickModel('phi4:14b');
+  const effortPhi = await js(`(() => ({ off: document.querySelector('#effort-btn').classList.contains('unsupported'), title: document.querySelector('#effort-btn').title }))()`);
+  check('effort: disabled with reason on Phi-4', effortPhi.off && /no thinking/.test(effortPhi.title), effortPhi.title);
+  await pickModel('qwen3-vl:4b');
+  // Theme picker + true dark + compact
+  await js("document.querySelector('#theme-btn').click(); 'ok'");
+  await waitFor('theme picker', "document.querySelectorAll('.theme-picker .theme-choice').length === 3");
+  await shot('18-theme-picker.png');
+  await js("document.querySelector('.theme-picker [data-theme-choice=light]').click(); 'ok'");
+  await sleep(450);
+  const lightBg = await js("getComputedStyle(document.body).backgroundColor + '|' + document.documentElement.dataset.theme");
+  await js("document.querySelector('.theme-picker [data-theme-choice=dark]').click(); 'ok'");
+  await sleep(450);
+  const darkState = await js(`(() => ({ bg: getComputedStyle(document.body).backgroundColor, theme: document.documentElement.dataset.theme,
+    sidebar: document.querySelector('#sidebar').getBoundingClientRect().width,
+    toolH: document.querySelector('#attach-btn').getBoundingClientRect().height }))()`);
+  check('theme: light then true-dark switch works', /light/.test(lightBg) && darkState.theme === 'dark' && darkState.bg === 'rgb(5, 5, 7)', lightBg + ' -> ' + JSON.stringify(darkState));
+  check('ui compact: sidebar/tool buttons smaller', darkState.sidebar <= 255 && darkState.toolH <= 36, JSON.stringify(darkState));
+  await js("document.querySelector('.theme-picker [data-cancel]').click(); 'ok'");
+  await sleep(400);
+  await shot('19-dark-compact-chat.png');
+
+  // Downloaded on this PC: every local model listed + deletable (incl.
+  // non-catalog Ollama model and built-in), default/active reassigned.
+  await js("window.__mindloom.showView('models'); document.querySelector('#view-models .page-body').scrollTop = 0; 'ok'");
+  await waitFor('downloaded section lists all local models', "document.querySelectorAll('#downloaded-models [data-downloaded-model]').length >= 5", 20000);
+  const dlState = await js(`(() => ({
+    cards: document.querySelectorAll('#downloaded-models [data-downloaded-model]').length,
+    deleteBtns: document.querySelectorAll('#downloaded-models [data-delete]').length,
+    text: document.querySelector('#downloaded-models').textContent,
+    catalogDelete: [...document.querySelectorAll('#catalog-models button')].some(b => b.textContent.includes('Delete'))
+  }))()`);
+  check('downloaded: all Ollama (incl. non-catalog) + built-in listed with Delete buttons',
+    dlState.cards >= 5 && dlState.deleteBtns >= 5 && /my-custom-model:7b/.test(dlState.text) && /Downloaded|on this computer/.test(dlState.text) && dlState.catalogDelete,
+    dlState.cards + ' cards, ' + dlState.deleteBtns + ' delete buttons');
+  await shot('20-downloaded-models.png');
+  // Make the non-catalog model default + in use, then delete it.
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]');
+    card.querySelector('[data-default]').click();
+  })()`);
+  await sleep(500);
+  const customDefault = await js("window.__mindloom.state().currentModel + '|' + window.__mindloom.state().settings.defaultModel");
+  check('downloaded: non-catalog model can be default/in use', customDefault === 'my-custom-model:7b|my-custom-model:7b', customDefault);
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]');
+    card.querySelector('[data-delete]').click();
+  })()`);
+  await waitFor('delete confirm modal', "!!document.querySelector('.modal [data-ok]')");
+  const modalText = await js("document.querySelector('.modal').textContent");
+  check('downloaded: delete confirm names model + size freed + switch note',
+    /my-custom-model:7b/.test(modalText) && /frees/.test(modalText) && /switch to qwen3-vl:4b/.test(modalText), modalText.slice(0, 160));
+  await js("document.querySelector('.modal [data-ok]').click(); 'ok'");
+  await waitFor('custom model deleted + reassigned', "!window.__mindloom.state().models.includes('my-custom-model:7b') && window.__mindloom.state().currentModel === 'qwen3-vl:4b'", 20000);
+  const afterDelete = await js(`(() => ({
+    models: window.__mindloom.state().models,
+    current: window.__mindloom.state().currentModel,
+    def: window.__mindloom.state().settings.defaultModel,
+    cardGone: !document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]')
+  }))()`);
+  check('downloaded: Ollama delete refreshes list, default/active reassigned',
+    afterDelete.cardGone && afterDelete.current === 'qwen3-vl:4b' && afterDelete.def === 'qwen3-vl:4b' && !afterDelete.models.includes('my-custom-model:7b'),
+    JSON.stringify(afterDelete));
+  // Built-in delete from the same section (f16+f32 cache).
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="builtin:Qwen3-4B-q4f16_1-MLC"]');
+    card.querySelector('[data-delete]').click();
+  })()`);
+  await waitFor('builtin delete confirm', "!!document.querySelector('.modal [data-ok]')");
+  await js("document.querySelector('.modal [data-ok]').click(); 'ok'");
+  await waitFor('builtin model deleted', "window.__mindloom.builtin().store.downloaded.length === 0 && !document.querySelector('[data-downloaded-model=\"builtin:Qwen3-4B-q4f16_1-MLC\"]')", 20000);
+  check('downloaded: built-in model deleted from Downloaded section', true);
+  await js("window.__mindloom.showView('chat'); 'ok'");
 
   // Tabs/groups/pins persist across reload
   const tabsSnapshot = await js("JSON.stringify({tabs: window.__mindloom.tabs().tabs.length, groups: window.__mindloom.tabs().groups.length, pinned: window.__mindloom.tabs().tabs.filter(t => t.pinned).length})");

@@ -165,8 +165,7 @@
         'Your Ollama AI still works — use that instead.';
     }
     if (probe.reason === 'no-f16') {
-      return 'Your GPU does not support the shader-f16 feature these built-in models need. ' +
-        'Your Ollama AI still works — use that instead.';
+      return 'Your GPU has no shader-f16 — MindLoom uses the f32 version of each built-in model instead (same AI).';
     }
     return 'The built-in engine could not start on this computer. Your Ollama AI still works — use that instead.';
   }

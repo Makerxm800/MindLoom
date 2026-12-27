@@ -53,13 +53,14 @@ Download more free models that run **inside MindLoom** — no Ollama or any othe
 - **Hermes 3 Llama 8B** — the built-in model that supports Agent tools
 - **DeepSeek-R1 7B** — reasoning specialist
 
-Download with progress, cancel, delete, use, or make one your default AI. Switch any time with the **Provider** picker at the top (**MindLoom Built-in**). Built-in models need WebGPU; if your computer does not support it, MindLoom says so plainly and the Ollama AI still works.
+Download with progress, cancel, delete, use, or make one your default AI. The **Downloaded on this PC** section at the top of the Models page lists every model on your computer — all Ollama models (even ones you pulled yourself that are not in the catalog) and built-in models — with size and a **Delete** button that frees the space and safely switches your default/in-use model to another downloaded one. Switch any time with the **Provider** picker at the top (**MindLoom Built-in**). Built-in models need WebGPU; if your GPU has no shader-f16, MindLoom automatically downloads the f32 version instead, and if WebGPU is missing entirely it switches you to the Ollama AI — no dead warning screens. The **Download MindLoom AI** button checks prerequisites first (starts Ollama if installed, guides the one-time install/update if needed), then downloads with progress and plain-words retry on errors.
 
 ## What it can do
 
 - **Chat** — streaming answers, markdown, code blocks and tables
 - **Chat tabs** — browser-style tabs across the top: pin tabs, group them with names and colours, collapse groups, drag to reorder, right-click for options. Tabs, groups and pins are remembered
-- **Deep thinking** — watch the AI reason step by step (collapsible)
+- **Deep thinking + Effort** — watch the AI reason step by step (collapsible). The **Effort** button (Fast / Balanced / Deep) controls how hard thinking models work; buttons a model cannot do (thinking, images, Agent tools, Effort) turn off with the reason on hover — for Ollama, built-in and provider models alike. Web search and Create image are MindLoom features and work with any model
+- **Themes** — tap the round theme button beside the gear: **Dark** (really dark), **Light**, or **Device**, plus MindLoom accent themes. Compact desktop UI, smooth animations everywhere
 - **Image understanding** — attach, drag-and-drop or paste (Ctrl+V) a photo and ask about it; one-click screenshot too
 - **Files** — attach text/code files and ask questions about them
 - **Skills** — instruction packs you turn on per chat: Code Helper, Roblox Luau, Writing, Research, Study / Teacher, Image Prompts, GitHub Helper, plus your own custom skills (create, import/export `.md`). Use the Skills button in the composer or type `/skill code`

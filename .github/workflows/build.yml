@@ -10,15 +10,21 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
       - run: npm install --no-audit --no-fund
       - run: npm test
 
@@ -31,16 +37,18 @@ jobs:
         include:
           - os: windows-latest
             args: --win
-          - os: macos-latest
+          - os: macos-15
             args: --mac
           - os: ubuntu-latest
             args: --linux
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+          cache: npm
       - run: npm install --no-audit --no-fund
       - name: Build installers
         run: npx electron-builder ${{ matrix.args }} --publish never
@@ -86,6 +94,13 @@ jobs:
             **MindLoom — free local AI on your computer. Free forever. No API key. No account.**
 
             One AI that chats, thinks deeply, understands images and can search the web free. Internet is only needed for the first model download and optional web search — after that it works offline.
+
+            **What's new in v1.1.0**
+            - Effort Fast / Balanced / Deep for faster or deeper replies (thinking models)
+            - Buttons only on when your model supports them — Deep thinking, vision, Agent, Effort
+            - Download MindLoom AI does the needed step first; built-in models auto-download the f32 version on GPUs without shader-f16
+            - Downloaded on this PC: delete any local Ollama or built-in model, see size freed
+            - Tab + model-switch fixes, compact UI, true-dark mode + theme buttons, secret inputs fixed
 
             **Which download do I need?**
             - **Windows:** `MindLoom-*-x64-setup.exe` (installer) or `MindLoom-*-x64-portable.exe` (no install, data travels beside the exe)
