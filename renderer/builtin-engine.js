@@ -98,9 +98,10 @@ window.BuiltinEngine = (function () {
 
   // Streaming chat. messages: OpenAI shape (content may be parts for vision).
   // onChunk({content, toolCalls}) per delta; resolves {toolCalls, usage}.
-  async function chat({ modelId, messages, temperature, tools, onChunk, cancelFlag }) {
+  async function chat({ modelId, messages, temperature, maxTokens, tools, onChunk, cancelFlag }) {
     const eng = await loadModel(modelId, null, null);
     const request = { messages, stream: true, temperature: temperature == null ? 0.7 : temperature };
+    if (maxTokens) request.max_tokens = maxTokens;
     if (tools && tools.length) request.tools = tools;
     const stream = await eng.chat.completions.create(request);
     const toolCalls = [];

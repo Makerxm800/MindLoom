@@ -22,6 +22,9 @@ const { TAB_GROUP_COLORS, validateTabStore, tabForChat, openTab: openTabOp, clos
 const { GOOGLE_SERVICES, googleServiceById, googleToolDefinitions, isGoogleTool,
   googleServiceForTool, validateGoogleStore, GOOGLE_SETUP_STEPS } = window.WAF;
 const { SETTINGS_SECTIONS, sectionForCard, sectionById, searchSettings } = window.WAF;
+const { capsFromList, normalizeOllamaCaps, providerModelCaps, featureGates, stripImagesIfNoVision } = window.WAF;
+const { EFFORT_LEVELS, EFFORT_LABELS, validEffort, effortSupport, effortParams, trimHistory } = window.WAF;
+const { ollamaDownloadPlan, builtinVariant, builtinDownloadPlan, friendlyDownloadError } = window.WAF;
 const icon = window.ICONS.icon;
 const api = window.mindloom;
 
@@ -35,8 +38,43 @@ let activeChatId = null;
 let currentModel = localStorage.getItem(LS_MODEL) || settings.defaultModel || DEFAULT_MODEL;
 let ollama = { state: 'checking', version: '', models: [] };
 let capsCache = {}; // model -> [caps]
-let attachments = []; // {kind:'image',dataUrl,name} | {kind:'file',name,text}
+let attachments = []; // current chat's attachments (per-chat, see composerState)
+const composerState = new Map(); // chatId -> {draft, attachments, scrollTop}
+function saveComposerState() {
+  if (!activeChatId) return;
+  const input = $('#composer-input');
+  const box = $('#messages');
+  composerState.set(activeChatId, {
+    draft: input ? input.value : '',
+    attachments,
+    scrollTop: box ? box.scrollTop : 0
+  });
+}
+function restoreComposerState(chatId) {
+  const saved = composerState.get(chatId);
+  attachments = saved ? saved.attachments : [];
+  const input = $('#composer-input');
+  if (input) { input.value = saved ? saved.draft : ''; autoGrow(); }
+  renderAttachments();
+}
+function switchActiveChat(chatId) {
+  saveComposerState();
+  activeChatId = chatId;
+  restoreComposerState(chatId);
+}
 let thinkOn = settings.thinkDefault;
+function currentEffort() {
+  const chat = activeChat();
+  return validEffort((chat && chat.effort) || settings.effort);
+}
+function setEffort(level) {
+  const lvl = validEffort(level);
+  settings.effort = lvl; saveSettings();
+  const chat = activeChat();
+  if (chat) { chat.effort = lvl; saveChats(); }
+  thinkOn = lvl !== 'fast';
+  renderToggles();
+}
 let webOn = settings.webSearchDefault;
 let imageMode = false;
 let streaming = null; // {id, chatId, msgEl, thinkingEl, textEl, msg}
@@ -86,19 +124,75 @@ function installedNames() { return ollama.models.map((m) => m.name); }
 function isInstalled(name) {
   return installedNames().some((n) => n === name || n === name + ':latest' || name === n + ':latest');
 }
-function capsFor(model) {
+function capsFor(model) { // list form, for badges
+  const caps = ollamaCaps(model);
+  return ['vision', 'thinking', 'tools', 'code'].filter((c) => caps[c] === true);
+}
+function ollamaCaps(model) {
   if (capsCache[model]) return capsCache[model];
-  return guessCaps(model);
+  const entry = catalogEntry(model);
+  if (entry) return { ...capsFromList(entry.caps, true), source: 'catalog' };
+  // Unknown Ollama model: name guess, marked unknown so UI tries cleanly
+  // until /api/show answers with the real capabilities.
+  return { ...capsFromList(guessCaps(model), false), vision: guessCaps(model).includes('vision') ? true : null,
+    thinking: guessCaps(model).includes('thinking') ? true : null,
+    tools: guessCaps(model).includes('tools') ? true : null, source: 'name-guess' };
 }
 async function refreshCaps(model) {
-  if (!model || capsCache[model] || ollama.state !== 'connected') return;
+  if (!model || capsCache[model] || ollama.state !== 'connected') { renderToggles(); return; }
   const res = await api.ollamaShow(settings.ollamaHost, model).catch(() => null);
-  if (res && res.ok && Array.isArray(res.capabilities)) {
-    const map = { vision: 'vision', thinking: 'thinking', tools: 'tools', completion: null };
-    capsCache[model] = res.capabilities.map((c) => map[c]).filter(Boolean);
-  } else {
-    capsCache[model] = guessCaps(model);
+  const caps = res && res.ok ? normalizeOllamaCaps(res.capabilities) : null;
+  if (caps) capsCache[model] = caps;
+  // Only repaint if this model is still the selected one (fast switching).
+  if (model === currentModel && activeProvider().id === 'ollama') {
+    renderToggles(); renderModeSwitch();
+    if (!$('#view-models').hidden) renderModels();
   }
+}
+// The selected model + what it can do, whichever provider is active.
+function currentSelection() {
+  const prov = activeProvider();
+  if (prov.id === 'builtin') {
+    const m = builtinModelById(builtinStore.currentModel);
+    return { provider: prov, model: builtinStore.currentModel, label: m ? m.label : 'Built-in model',
+      caps: { ...capsFromList(builtinCaps(builtinStore.currentModel), true), source: 'builtin-catalog' } };
+  }
+  if (prov.id !== 'ollama') {
+    const cfg = providerConfig(prov.id);
+    return { provider: prov, model: cfg.model, label: cfg.model || prov.name,
+      caps: providerModelCaps(prov.id, cfg.model) };
+  }
+  const entry = catalogEntry(currentModel);
+  return { provider: prov, model: currentModel, label: entry ? entry.label : currentModel, caps: ollamaCaps(currentModel) };
+}
+function currentCaps() { return currentSelection().caps; }
+function currentGates() {
+  const sel = currentSelection();
+  return featureGates(sel.caps, sel.label);
+}
+// Called after every model/provider switch: capability UI + agent fallback.
+let warmTimer = null;
+function warmCurrentModel() {
+  const sel = currentSelection();
+  if (sel.provider.id !== 'ollama' || ollama.state !== 'connected' || !isInstalled(sel.model)) return;
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(() => {
+    if (api.ollamaWarmup) api.ollamaWarmup(settings.ollamaHost, sel.model, settings.keepAlive).catch(() => {});
+  }, 400);
+}
+function onSelectionChanged(announce) {
+  warmCurrentModel();
+  renderModelPicker();
+  renderToggles();
+  renderModeSwitch();
+  const gates = currentGates();
+  if (agentMode && !gates.tools.enabled) {
+    agentMode = false;
+    updateSettings({ agentEnabled: false });
+    renderModeSwitch(); renderAgentBar();
+    toast(gates.tools.reason + ' Agent mode turned off — chat still works.', 'error');
+  }
+  if (announce && streaming) toast('Model switched — it applies to your next message. The current reply keeps finishing with the previous model.');
 }
 
 // ---------- providers (optional; default is the one free local AI) ----------
@@ -123,9 +217,9 @@ function setActiveProvider(id) {
   settings = validateSettings(settings);
   saveSettings();
   renderProviderPicker();
-  renderModelPicker();
   renderOnboarding();
   renderStatusPill();
+  onSelectionChanged(true);
 }
 function renderProviderPicker() {
   const picker = $('#provider-picker');
@@ -142,13 +236,28 @@ function renderProviderPicker() {
 
 // ---------- toast / modal / context menu ----------
 function toast(message, kind) {
+  const root = $('#toast-root');
+  // Never stack duplicates; cap visible toasts at 3.
+  for (const old of [...root.children]) {
+    if (old.textContent === message) { old.classList.remove('toast-pop'); void old.offsetWidth; old.classList.add('toast-pop'); return; }
+  }
+  while (root.children.length >= 3) root.firstChild.remove();
   const el = document.createElement('div');
   el.className = 'toast' + (kind ? ' ' + kind : '');
   el.textContent = message;
-  $('#toast-root').appendChild(el);
-  setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 300); }, kind === 'error' ? 7000 : 4200);
+  root.appendChild(el);
+  setTimeout(() => { el.classList.add('toast-out'); setTimeout(() => el.remove(), 240); }, kind === 'error' ? 7000 : 4200);
 }
-function closeModal() { $('#modal-root').innerHTML = ''; }
+function closeModal() {
+  const root = $('#modal-root');
+  const backdrop = root.firstChild;
+  if (!backdrop) return;
+  if (backdrop.classList.contains('closing')) return;
+  backdrop.classList.add('closing');
+  const instant = document.documentElement.classList.contains('calm') ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  setTimeout(() => { if (backdrop.parentNode === root) backdrop.remove(); }, instant ? 0 : 170);
+}
 function showModal({ title, body, inputValue, confirmText, danger, onConfirm }) {
   const root = $('#modal-root');
   root.innerHTML = '';
@@ -199,6 +308,65 @@ function applyAppearance() {
   document.documentElement.dataset.accent = settings.accent;
   document.documentElement.dataset.font = settings.fontSize;
   document.documentElement.classList.toggle('calm', settings.calmMotion);
+  const btn = $('#theme-btn');
+  if (btn) {
+    btn.innerHTML = icon(settings.theme === 'light' ? 'sun' : settings.theme === 'system' ? 'monitor' : 'moon', 17);
+    btn.title = 'Theme: ' + (settings.theme === 'system' ? 'Device' : settings.theme === 'light' ? 'Light' : 'Dark (true dark)') + ' — tap to change';
+    btn.setAttribute('aria-label', btn.title);
+  }
+}
+const THEME_CHOICES = [
+  { value: 'dark', label: 'Dark', sub: 'True dark', icon: 'moon' },
+  { value: 'light', label: 'Light', sub: 'Bright', icon: 'sun' },
+  { value: 'system', label: 'Device', sub: 'Follows your system', icon: 'monitor' }
+];
+const ACCENT_COLORS = { violet: '#7c5cff', blue: '#3b82f6', teal: '#14b8a6', green: '#22c55e', amber: '#f59e0b', rose: '#f43f5e' };
+function setTheme(value) {
+  settings.theme = value; settings = validateSettings(settings); saveSettings();
+  document.documentElement.classList.add('theme-switching');
+  applyAppearance();
+  setTimeout(() => document.documentElement.classList.remove('theme-switching'), 350);
+}
+function openThemePicker() {
+  const root = $('#modal-root');
+  root.innerHTML = '';
+  const backdrop = document.createElement('div');
+  backdrop.className = 'modal-backdrop';
+  backdrop.innerHTML = '<div class="modal theme-picker" role="dialog" aria-modal="true" aria-label="Theme">' +
+    '<h3>Theme</h3><p>Pick a look. Dark is really dark. Accent themes are MindLoom originals.</p>' +
+    '<div class="theme-choices"></div><label class="theme-accent-label">Accent theme</label>' +
+    '<div class="accent-row theme-accents"></div>' +
+    '<div class="modal-actions"><button class="primary-btn" data-cancel type="button">Done</button></div></div>';
+  const choices = backdrop.querySelector('.theme-choices');
+  for (const choice of THEME_CHOICES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'theme-choice theme-choice-' + choice.value + (settings.theme === choice.value ? ' selected' : '');
+    b.dataset.themeChoice = choice.value;
+    b.innerHTML = icon(choice.icon, 20) + '<span><b></b><small></small></span>';
+    b.querySelector('b').textContent = choice.label;
+    b.querySelector('small').textContent = choice.sub;
+    b.onclick = () => {
+      setTheme(choice.value);
+      choices.querySelectorAll('.theme-choice').forEach((el) => el.classList.toggle('selected', el === b));
+    };
+    choices.appendChild(b);
+  }
+  const accents = backdrop.querySelector('.theme-accents');
+  for (const [name, color] of Object.entries(ACCENT_COLORS)) {
+    const dot = document.createElement('button');
+    dot.className = 'accent-dot' + (settings.accent === name ? ' selected' : '');
+    dot.type = 'button'; dot.title = name; dot.setAttribute('aria-label', name + ' accent');
+    dot.style.background = color;
+    dot.onclick = () => {
+      settings.accent = name; settings = validateSettings(settings); saveSettings(); applyAppearance();
+      accents.querySelectorAll('.accent-dot').forEach((el) => el.classList.toggle('selected', el === dot));
+    };
+    accents.appendChild(dot);
+  }
+  backdrop.querySelector('[data-cancel]').onclick = closeModal;
+  backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) closeModal(); });
+  root.appendChild(backdrop);
 }
 systemDark.addEventListener('change', applyAppearance);
 
@@ -206,7 +374,9 @@ systemDark.addEventListener('change', applyAppearance);
 // Settings is a popup over the app (tiny circle gear button), not a page/tab.
 function openSettings() {
   settingsOpen = true;
+  clearTimeout(settingsCloseTimer);
   const popup = $('#settings-popup');
+  popup.classList.remove('closing');
   popup.hidden = false;
   renderSettings();
   $('#nav-settings').classList.add('active');
@@ -214,10 +384,18 @@ function openSettings() {
   const search = document.querySelector('.settings-search input');
   if (search) setTimeout(() => search.focus(), 60);
 }
+let settingsCloseTimer = null;
 function closeSettings() {
   if (!settingsOpen) return;
   settingsOpen = false;
-  $('#settings-popup').hidden = true;
+  const popup = $('#settings-popup');
+  popup.classList.add('closing');
+  clearTimeout(settingsCloseTimer);
+  const instant = document.documentElement.classList.contains('calm') ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  settingsCloseTimer = setTimeout(() => {
+    if (!settingsOpen) { popup.hidden = true; popup.classList.remove('closing'); }
+  }, instant ? 0 : 180);
   $('#nav-settings').classList.remove('active');
   $('#nav-settings').setAttribute('aria-pressed', 'false');
   $('#nav-settings').focus();
@@ -319,10 +497,11 @@ function deleteChat(chat) {
     confirmText: 'Delete', danger: true,
     onConfirm: () => {
       chats = chats.filter((c) => c.id !== chat.id);
+      composerState.delete(chat.id);
       tabStore = pruneTabs(tabStore, chats.map((c) => c.id));
       saveTabStore();
       const tab = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
-      if (activeChatId === chat.id) activeChatId = tab ? tab.chatId : (chats.length ? sortedChats()[0].id : null);
+      if (activeChatId === chat.id) switchActiveChat(tab ? tab.chatId : (chats.length ? sortedChats()[0].id : null));
       if (activeChatId && !tabForChat(tabStore, activeChatId)) {
         tabStore = openTabOp(tabStore, activeChatId, uid); saveTabStore();
       }
@@ -341,17 +520,18 @@ async function exportChat(chat) {
 function newChat() {
   const chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
   chats.unshift(chat);
-  activeChatId = chat.id;
+  switchActiveChat(chat.id);
   tabStore = openTabOp(tabStore, chat.id, uid);
   saveTabStore();
   saveChats(); renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills(); showView('chat');
+  $('#composer-input').focus();
 }
 function ensureChat() {
   let chat = activeChat();
   if (!chat) {
     chat = { id: uid(), projectId: activeProjectId || '', artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
     chats.unshift(chat);
-    activeChatId = chat.id;
+    switchActiveChat(chat.id);
     tabStore = openTabOp(tabStore, chat.id, uid);
     saveTabStore();
   }
@@ -362,7 +542,7 @@ function ensureChat() {
 // ---------- chat tabs (browser-style, pinned + groups) ----------
 function activateChat(chatId) {
   if (!chats.some((c) => c.id === chatId)) return;
-  activeChatId = chatId;
+  if (chatId !== activeChatId) switchActiveChat(chatId);
   tabStore = openTabOp(tabStore, chatId, uid);
   saveTabStore();
   renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills(); showView('chat');
@@ -374,7 +554,7 @@ function closeTabUi(tabId) {
   if (!tabStore.tabs.length) { newChat(); return; }
   if (wasActive) {
     const tab = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
-    if (tab) { activeChatId = tab.chatId; }
+    if (tab) switchActiveChat(tab.chatId);
   }
   renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills();
 }
@@ -472,7 +652,7 @@ function tabMenu(x, y, tab, chat) {
   items.push({ label: 'Close other tabs', icon: 'close', action: () => {
     tabStore = closeOtherTabsOp(tabStore, tab.id); saveTabStore();
     const active = tabStore.tabs.find((t) => t.id === tabStore.activeTabId);
-    if (active) activeChatId = active.chatId;
+    if (active && active.chatId !== activeChatId) switchActiveChat(active.chatId);
     renderChatList(); renderMessages(); renderAgentBar(); renderActiveSkills();
   } });
   showContextMenu(x, y, items);
@@ -535,6 +715,7 @@ async function refreshStatus() {
   renderStatusPill();
   renderProviderPicker();
   renderModelPicker();
+  renderToggles();
   renderOnboarding();
   if (!$('#view-models').hidden) renderModels();
   return ollama;
@@ -556,6 +737,15 @@ function renderStatusPill() {
   pill.innerHTML = '<span class="status-dot ' + dot + '"></span><span></span>';
   pill.querySelector('span:last-child').textContent = text;
   pill.title = ollama.state === 'connected' ? 'Connected to Ollama at ' + settings.ollamaHost : 'Ollama is not answering at ' + settings.ollamaHost;
+}
+function capsSummary() {
+  const caps = currentCaps();
+  const parts = [];
+  if (caps.vision === true) parts.push('vision');
+  if (caps.thinking === true) parts.push('thinking');
+  if (caps.tools === true) parts.push('tools');
+  if (!parts.length) return caps.known ? ' · text chat' : '';
+  return ' · ' + parts.join(' · ');
 }
 function renderModelPicker() {
   const picker = $('#model-picker');
@@ -579,7 +769,7 @@ function renderModelPicker() {
     $('#ai-name').textContent = settings.assistantName;
     const m = builtinModelById(builtinStore.currentModel);
     $('#ai-model-line').textContent = m
-      ? m.label + ' · built-in, free, on your computer'
+      ? m.label + ' · built-in, free, on your computer' + capsSummary()
       : 'Built-in AI — download a model in Models';
     return;
   }
@@ -593,7 +783,7 @@ function renderModelPicker() {
     picker.value = cfg.model || '';
     $('#ai-name').textContent = settings.assistantName;
     $('#ai-model-line').textContent = prov.name + (cfg.model ? ' · ' + cfg.model : '') +
-      (prov.type === 'free-local' ? ' · free, local' : prov.type === 'free-tier' ? ' · free tier, your key' : ' · your API key');
+      (prov.type === 'free-local' ? ' · free, local' : prov.type === 'free-tier' ? ' · free tier, your key' : ' · your API key') + capsSummary();
     return;
   }
   const names = installedNames();
@@ -617,7 +807,7 @@ function renderModelPicker() {
   const entry = catalogEntry(currentModel);
   $('#ai-name').textContent = settings.assistantName;
   $('#ai-model-line').textContent = ollama.state === 'connected' && isInstalled(currentModel)
-    ? (entry ? entry.label : currentModel) + ' · free, on your computer'
+    ? (entry ? entry.label : currentModel) + ' · free, on your computer' + capsSummary()
     : 'Your free AI, on your computer';
 }
 function pullProgressHtml(model) {
@@ -639,15 +829,16 @@ function renderOnboarding() {
   if (ollama.state === 'connected' && ollama.models.length && settings.onboarded) { box.innerHTML = ''; return; }
   if (hasMessages && ollama.state === 'connected') { box.innerHTML = ''; return; }
   let html = '';
-  if (ollama.state !== 'connected') {
-    html = '<div class="onboard-card"><h2>Your free AI needs Ollama (one-time setup)</h2>' +
+  const plan = ollamaDownloadPlan(ollama, 'Qwen3-VL 4B');
+  if (ollama.state !== 'connected' || plan.action === 'update-ollama') {
+    html = '<div class="onboard-card"><h2>Download MindLoom AI</h2>' +
       '<p class="free-line">Free forever. No API key. No account.</p>' +
-      '<p>MindLoom runs a real AI model on your own computer using Ollama, a free app. Install Ollama once, then MindLoom does the rest. Internet is only needed for this first setup and the first model download — after that, chat, deep thinking and image understanding work offline.</p>' +
+      '<ol class="steps">' + plan.steps.map((s) => '<li>' + escapeHtml(s) + '</li>').join('') + '</ol>' +
+      pullProgressHtml(DEFAULT_MODEL) +
       '<div class="onboard-actions">' +
-      '<button class="primary-btn" id="ob-download-ollama" type="button">' + icon('download', 18) + 'Download Ollama (free)</button>' +
-      '<button class="ghost-btn" id="ob-start" type="button">' + icon('bolt', 18) + 'Try starting Ollama</button>' +
-      '<button class="ghost-btn" id="ob-retry" type="button">' + icon('refresh', 18) + 'Retry</button>' +
-      '<button class="ghost-btn" id="ob-builtin" type="button">' + icon('cube', 18) + 'Use built-in models instead (no Ollama)</button></div></div>';
+      '<button class="primary-btn" id="ob-primary" type="button">' + icon('download', 18) + escapeHtml(plan.primary) + '</button>' +
+      '<button class="ghost-btn" id="ob-retry" type="button">' + icon('refresh', 18) + 'Check again</button>' +
+      '<button class="ghost-btn" id="ob-builtin" type="button">' + icon('cube', 18) + 'Built-in models instead</button></div></div>';
   } else {
     const pull = pulls[DEFAULT_MODEL];
     html = '<div class="onboard-card"><h2>One click: download your free AI</h2>' +
@@ -657,24 +848,14 @@ function renderOnboarding() {
       '<div class="onboard-actions">' +
       (pull && !pull.error
         ? '<button class="ghost-btn" id="ob-cancel" type="button">' + icon('close', 18) + 'Cancel download</button>'
-        : '<button class="primary-btn" id="ob-pull" type="button">' + icon('download', 18) + 'Download my free AI (3.3 GB)</button>') +
+        : '<button class="primary-btn" id="ob-pull" type="button">' + icon('download', 18) + (pull && pull.error ? 'Retry download' : 'Download MindLoom AI (3.3 GB)') + '</button>') +
       '<button class="ghost-btn" id="ob-models" type="button">' + icon('cube', 18) + 'Choose a different model</button></div></div>';
   }
   box.innerHTML = html;
   const errEl = box.querySelector('.progress-text[style]');
   if (errEl && pulls[DEFAULT_MODEL]) errEl.textContent = pulls[DEFAULT_MODEL].error;
-  const dl = $('#ob-download-ollama');
-  if (dl) dl.onclick = () => api.openExternal('https://ollama.com/download');
-  const start = $('#ob-start');
-  if (start) start.onclick = async () => {
-    start.disabled = true;
-    start.textContent = 'Starting…';
-    const res = await api.ollamaStart(settings.ollamaHost).catch(() => null);
-    if (res && res.ok) { ollama = res.status; toast('Ollama started.', 'success'); }
-    else if (res && res.reason === 'not-found') toast('Ollama is not installed yet — download it first (free, no account).', 'error');
-    else toast('Ollama did not start. Open the Ollama app once, then press Retry.', 'error');
-    await refreshStatus();
-  };
+  const primary = $('#ob-primary');
+  if (primary) primary.onclick = () => downloadMindLoomAi(DEFAULT_MODEL, primary);
   const retry = $('#ob-retry');
   if (retry) retry.onclick = () => refreshStatus();
   const pullBtn = $('#ob-pull');
@@ -688,9 +869,37 @@ function renderOnboarding() {
 }
 
 // ---------- model downloads ----------
+// One clear action: prerequisite FIRST (start Ollama if installed, clear
+// install/update step if not), then the download itself with progress.
+async function downloadMindLoomAi(model, btn) {
+  const entry = catalogEntry(model);
+  const label = entry ? entry.label : model;
+  if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+  await refreshStatus();
+  let plan = ollamaDownloadPlan(ollama, label);
+  if (plan.action === 'start-ollama') {
+    toast('Starting Ollama for you…');
+    const res = await api.ollamaStart(settings.ollamaHost).catch(() => null);
+    if (res && res.ok) { ollama = res.status; toast('Ollama started — downloading now.', 'success'); }
+    else if (res && res.reason === 'not-found') ollama = { ...ollama, autoStart: 'not-found' };
+    await refreshStatus();
+    plan = ollamaDownloadPlan(ollama, label);
+  }
+  if (plan.action === 'install-ollama' || plan.action === 'update-ollama') {
+    toast(plan.message, 'error');
+    api.openExternal('https://ollama.com/download');
+    renderOnboarding();
+    if (!$('#view-models').hidden) renderModels();
+    return;
+  }
+  if (!plan.canDownload) { toast(plan.message || 'Ollama is not ready yet — press Check again.', 'error'); renderOnboarding(); return; }
+  await startPull(model);
+}
 async function startPull(model) {
   if (pulls[model] && !pulls[model].error) return;
-  if (ollama.state !== 'connected') { toast('Ollama is not running yet — set it up first.', 'error'); return; }
+  if (ollama.state !== 'connected') { await downloadMindLoomAi(model); return; }
+  const plan = ollamaDownloadPlan(ollama, model);
+  if (!plan.canDownload) { await downloadMindLoomAi(model); return; }
   pulls[model] = { id: uid(), status: 'Starting download…', completed: 0, total: 0, error: '' };
   renderOnboarding();
   if (!$('#view-models').hidden) renderModels();
@@ -723,8 +932,8 @@ api.onPullEvent(async (ev) => {
     renderOnboarding();
     if (!$('#view-models').hidden) renderModels();
   } else if (ev.type === 'error') {
-    pulls[model].error = ev.error || 'Download failed.';
-    toast('Download failed: ' + pulls[model].error, 'error');
+    pulls[model].error = friendlyDownloadError(ev.error || 'Download failed.');
+    toast(pulls[model].error, 'error');
     renderOnboarding();
     if (!$('#view-models').hidden) renderModels();
   }
@@ -738,19 +947,13 @@ function capsBadges(caps) {
 function renderModels() {
   renderBuiltinModels();
   const statusBox = $('#models-status');
-  if (ollama.state !== 'connected') {
-    statusBox.innerHTML = '<div class="card"><b>Ollama is not running.</b><p class="model-blurb">Free forever. No API key. No account. Install Ollama once, then download models here. Internet is only needed for downloads and optional web search.</p>' +
-      '<div class="onboard-actions"><button class="primary-btn" id="ms-download" type="button">' + icon('download', 18) + 'Download Ollama (free)</button>' +
-      '<button class="ghost-btn" id="ms-start" type="button">' + icon('bolt', 18) + 'Try starting Ollama</button>' +
-      '<button class="ghost-btn" id="ms-retry" type="button">' + icon('refresh', 18) + 'Retry</button></div></div>';
-    $('#ms-download').onclick = () => api.openExternal('https://ollama.com/download');
-    $('#ms-start').onclick = async () => {
-      const res = await api.ollamaStart(settings.ollamaHost).catch(() => null);
-      if (res && res.ok) toast('Ollama started.', 'success');
-      else if (res && res.reason === 'not-found') toast('Ollama is not installed yet — download it first.', 'error');
-      else toast('Ollama did not start. Open the Ollama app once, then Retry.', 'error');
-      await refreshStatus();
-    };
+  const msPlan = ollamaDownloadPlan(ollama, 'Qwen3-VL 4B');
+  if (ollama.state !== 'connected' || msPlan.action === 'update-ollama') {
+    statusBox.innerHTML = '<div class="card"><b>Download MindLoom AI</b>' +
+      '<ol class="steps">' + msPlan.steps.map((s) => '<li>' + escapeHtml(s) + '</li>').join('') + '</ol>' +
+      '<div class="onboard-actions"><button class="primary-btn" id="ms-primary" type="button">' + icon('download', 18) + escapeHtml(msPlan.primary) + '</button>' +
+      '<button class="ghost-btn" id="ms-retry" type="button">' + icon('refresh', 18) + 'Check again</button></div></div>';
+    $('#ms-primary').onclick = (e) => downloadMindLoomAi(DEFAULT_MODEL, e.currentTarget);
     $('#ms-retry').onclick = () => refreshStatus();
   } else {
     statusBox.innerHTML = '<div class="card"><b>Connected to Ollama' + (ollama.version ? ' ' + escapeHtml(ollama.version) : '') + '</b>' +
@@ -782,8 +985,10 @@ function renderModels() {
     card.querySelector('[data-use]').onclick = () => {
       currentModel = m.name;
       localStorage.setItem(LS_MODEL, m.name);
+      if (activeProvider().id !== 'ollama') setActiveProvider('ollama');
+      onSelectionChanged(true);
       refreshCaps(m.name);
-      renderModelPicker(); renderModels();
+      renderModels();
       toast('Now using ' + (entry ? entry.label : m.name) + '.', 'success');
       showView('chat');
     };
@@ -791,7 +996,7 @@ function renderModels() {
       settings.defaultModel = m.name;
       currentModel = m.name;
       localStorage.setItem(LS_MODEL, m.name);
-      saveSettings(); renderModelPicker(); renderModels();
+      saveSettings(); onSelectionChanged(true); renderModels();
       toast((entry ? entry.label : m.name) + ' is now your default AI.', 'success');
     };
     card.querySelector('[data-delete]').onclick = () => {
@@ -841,8 +1046,8 @@ function renderModels() {
     } else if (!installed) {
       const b = document.createElement('button');
       b.className = entry.isDefault ? 'primary-btn' : 'ghost-btn'; b.type = 'button';
-      b.innerHTML = icon('download', 16) + 'Download free';
-      b.onclick = () => startPull(entry.name);
+      b.innerHTML = icon('download', 16) + (pull && pull.error ? 'Retry download' : 'Download free');
+      b.onclick = () => downloadMindLoomAi(entry.name, b);
       actions.appendChild(b);
     }
     cat.appendChild(card);
@@ -859,7 +1064,9 @@ async function refreshBuiltinDownloaded() {
   // Engine cache is the source of truth; localStorage is only a hint.
   const found = [];
   for (const m of BUILTIN_MODELS) {
-    if (await window.BuiltinEngine.hasModel(m.id).catch(() => false)) found.push(m.id);
+    const variantId = m.id.replace('q4f16_1', 'q4f32_1');
+    if (await window.BuiltinEngine.hasModel(m.id).catch(() => false) ||
+        await window.BuiltinEngine.hasModel(variantId).catch(() => false)) found.push(m.id);
   }
   const before = builtinStore.downloaded.join(',');
   builtinStore.downloaded = found;
@@ -892,10 +1099,12 @@ function renderBuiltinModels() {
     '<p class="model-blurb">These download once (internet needed) and then run offline on your graphics card (WebGPU). ' +
     'The Ollama default AI below still works on any computer and sees images + thinks — built-in models are extra choices, ' +
     'and each card says honestly what it can and cannot do.</p>' +
-    (probeKnown && !probeKnown.ok
+    (probeKnown && !probeKnown.ok && probeKnown.reason !== 'no-f16'
       ? '<p class="model-blurb" style="color:var(--warn)"></p>' +
-        '<div class="onboard-actions"><button class="ghost-btn" data-ollama-fallback type="button">' + icon('cube', 16) + 'Use the Ollama AI instead</button></div>'
-      : '');
+        '<div class="onboard-actions"><button class="primary-btn" data-ollama-fallback type="button">' + icon('cube', 16) + 'Use the Ollama AI instead</button></div>'
+      : probeKnown && probeKnown.reason === 'no-f16'
+        ? '<p class="model-blurb" style="color:var(--warn)">Your GPU has no shader-f16 — no problem: MindLoom downloads the f32 version of each model instead (same AI, a bit more GPU memory).</p>'
+        : '');
   if (probeKnown && !probeKnown.ok) {
     intro.querySelector('[style]').textContent = builtinUnavailableReason(probeKnown);
     intro.querySelector('[data-ollama-fallback]').onclick = () => {
@@ -954,15 +1163,9 @@ function renderBuiltinModels() {
     if (busy) {
       mkBtn(icon('close', 16) + 'Cancel', 'ghost-btn', () => cancelBuiltinDownload(m.id), st.status === 'cancelling');
     } else if (!downloaded) {
-      const unavailable = builtinProbe && !builtinProbe.ok;
-      mkBtn(icon('download', 16) + 'Download free', m.recommended ? 'primary-btn' : 'ghost-btn',
-        () => downloadBuiltinModel(m.id), !!unavailable);
-      if (unavailable) {
-        const hint = document.createElement('div');
-        hint.className = 'hint';
-        hint.textContent = 'WebGPU unavailable here — see above.';
-        actions.appendChild(hint);
-      }
+      const plan = builtinDownloadPlan(builtinProbe, m.label);
+      mkBtn(icon('download', 16) + (st && st.status === 'error' ? 'Retry download' : plan.primary),
+        m.recommended ? 'primary-btn' : 'ghost-btn', () => downloadBuiltinModel(m.id), false);
     } else {
       mkBtn('Use this AI', 'primary-btn', () => useBuiltinModel(m.id, false));
       mkBtn('Make default', 'ghost-btn', () => useBuiltinModel(m.id, true));
@@ -971,21 +1174,30 @@ function renderBuiltinModels() {
     box.appendChild(card);
   }
 }
+function builtinEngineId(modelId) {
+  return builtinVariant(modelId, builtinProbe).modelId;
+}
 async function downloadBuiltinModel(modelId) {
   const m = builtinModelById(modelId);
   if (!m || builtinIsBusy(builtinDownloads[modelId])) return;
   const probe = await refreshBuiltinProbe();
-  if (!probe.ok) {
-    toast(builtinUnavailableReason(probe), 'error');
-    renderBuiltinModels();
+  const plan = builtinDownloadPlan(probe, m.label);
+  if (!plan.canDownload) {
+    // No dead warning: switch to the Ollama AI which works here.
+    toast(plan.message, 'error');
+    setActiveProvider('ollama');
+    showView('chat');
+    renderOnboarding();
     return;
   }
+  const variant = builtinVariant(modelId, probe);
+  if (variant.fallback) toast(variant.note);
   builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'start' });
   const flag = { cancelled: false };
   builtinCancelFlags[modelId] = flag;
   renderBuiltinModels();
   try {
-    await window.BuiltinEngine.loadModel(modelId, (r) => {
+    await window.BuiltinEngine.loadModel(variant.modelId, (r) => {
       builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId],
         { type: 'progress', progress: r.progress, text: r.text });
       if (!$('#view-models').hidden) renderBuiltinModels();
@@ -1000,8 +1212,7 @@ async function downloadBuiltinModel(modelId) {
       builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'cancelled' });
       toast('Download cancelled. Partial files were removed.');
     } else {
-      const msg = 'Built-in download failed: ' + String(err && err.message || err) +
-        ' Check your internet and GPU memory, or use the Ollama AI instead.';
+      const msg = friendlyDownloadError(err, 'Built-in download');
       builtinDownloads[modelId] = builtinDownloadReducer(builtinDownloads[modelId], { type: 'error', error: msg });
       toast(msg, 'error');
     }
@@ -1041,6 +1252,7 @@ function deleteBuiltinModel(modelId) {
     onConfirm: async () => {
       try {
         await window.BuiltinEngine.deleteModel(modelId);
+        await window.BuiltinEngine.deleteModel(modelId.replace('q4f16_1', 'q4f32_1')).catch(() => {});
         builtinStore.downloaded = builtinStore.downloaded.filter((id) => id !== modelId);
         if (builtinStore.currentModel === modelId) {
           builtinStore.currentModel = builtinStore.downloaded[0] || '';
@@ -1048,7 +1260,7 @@ function deleteBuiltinModel(modelId) {
         }
         delete builtinDownloads[modelId];
         saveBuiltinStore();
-        renderBuiltinModels(); renderModelPicker();
+        renderBuiltinModels(); onSelectionChanged(true);
         toast((m ? m.label : modelId) + ' deleted.', 'success');
       } catch (err) {
         toast('Delete failed: ' + String(err && err.message || err), 'error');
@@ -1067,6 +1279,7 @@ const SUGGESTIONS = [
 function renderMessages() {
   const box = $('#messages');
   box.innerHTML = '';
+  box.classList.remove('messages-enter'); void box.offsetWidth; box.classList.add('messages-enter');
   const chat = activeChat();
   if (!chat || !chat.messages.length) {
     const empty = document.createElement('div');
@@ -1093,6 +1306,38 @@ function renderMessages() {
     return;
   }
   chat.messages.forEach((msg, i) => box.appendChild(messageEl(chat, msg, i)));
+  const saved = composerState.get(chat.id);
+  if (saved && saved.scrollTop > 0 && !(streaming && streaming.chat === chat)) box.scrollTop = saved.scrollTop;
+  else scrollMessages(true);
+  rebindStreamingDom();
+}
+// If a reply is streaming into this chat, point the stream at the fresh DOM
+// (tab switches re-render messages; without this the stream writes to
+// detached nodes and the reply looks frozen/broken when you come back).
+function rebindStreamingDom() {
+  if (!streaming || !streaming.chat || streaming.chat.id !== activeChatId) return;
+  const chat = streaming.chat;
+  const idx = chat.messages.indexOf(streaming.msg);
+  if (idx < 0) return;
+  const body = $('#messages').querySelector('.msg[data-index="' + idx + '"] .msg-body');
+  if (!body) return;
+  streaming.msgEl = body;
+  streaming.textEl = body.querySelector('.msg-text');
+  if (streaming.msg.thinking) {
+    streaming.thinkingBox = thinkingEl(streaming.msg.thinking, true);
+    streaming.thinkingBox.classList.add('open');
+    body.insertBefore(streaming.thinkingBox, streaming.textEl);
+  } else streaming.thinkingBox = null;
+  if (streaming.msg.toolActivity && streaming.msg.toolActivity.length) {
+    streaming.activityBox = body.querySelector('.tool-activity');
+  }
+  if (!streaming.msg.content && !streaming.msg.thinking) {
+    const typing = document.createElement('div');
+    typing.className = 'typing';
+    typing.innerHTML = '<i></i><i></i><i></i>';
+    body.appendChild(typing);
+    streaming.typing = typing;
+  }
   scrollMessages(true);
 }
 function scrollMessages(force) {
@@ -1272,7 +1517,12 @@ function buildPayloadMessages(chat, searchContext, extraMessages) {
   return msgs;
 }
 async function sendMessage() {
-  if (streaming) return;
+  if (streaming) {
+    toast(streaming.chat && streaming.chat.id !== activeChatId
+      ? 'A reply is still finishing in another tab — your draft here is saved. Wait for it, or press Stop.'
+      : 'Wait for the current reply, or press Stop.');
+    return;
+  }
   const input = $('#composer-input');
   const text = input.value.trim();
   if (!text && !attachments.length) return;
@@ -1344,14 +1594,9 @@ async function sendMessage() {
     if (prov.needsKey && !cfg.apiKey) { toast(prov.name + ' needs your API key — add it in Settings > Models & Providers. The default local AI needs no key.', 'error'); showView('settings'); return; }
   }
   const imageAtts = attachments.filter((a) => a.kind === 'image');
-  if (prov.id === 'builtin' && imageAtts.length && !builtinCaps(builtinStore.currentModel).includes('vision')) {
-    const m = builtinModelById(builtinStore.currentModel);
-    toast((m ? m.label : 'This built-in model') + ' cannot see images. Use Phi-3.5 Vision (built-in) or the Ollama default AI for images, or remove the image.', 'error');
-    return;
-  }
-  if (prov.id === 'ollama' && imageAtts.length && !capsFor(currentModel).includes('vision')) {
-    const entry = catalogEntry(currentModel);
-    toast((entry ? entry.label : currentModel) + ' cannot see images. Switch to Qwen3-VL (the default AI) in the model picker, or remove the image.', 'error');
+  const sel = currentSelection();
+  if (imageAtts.length && sel.caps.vision === false) {
+    toast(sel.label + ' cannot see images. Switch to a vision model (e.g. Qwen3-VL, the default AI) in the model picker, or remove the image. Your message and attachments are kept.', 'error');
     return;
   }
   const chat = ensureChat();
@@ -1373,11 +1618,21 @@ async function sendMessage() {
   await runAssistant(chat);
 }
 async function runAssistant(chat) {
+  // Snapshot provider/model/caps/toggles for THIS reply. Switching model,
+  // provider or tab mid-stream applies to the next message only and can
+  // never hijack or crash the reply already running.
+  const runSel = currentSelection();
+  const runProv = runSel.provider;
+  const runCaps = runSel.caps;
+  const runEffort = validEffort((chat && chat.effort) || settings.effort);
+  const runEffortSupport = effortSupport(runCaps, runProv.id, runSel.model, runSel.label);
+  const runParams = runEffortSupport.enabled ? effortParams(runEffort, runProv.id, settings) : null;
+  const runThink = runParams ? runParams.think : thinkOn && runCaps.thinking !== false;
+  const runWeb = webOn;
+  const runAgent = agentMode && settings.agentModeAvailable;
   const assistantMsg = {
     role: 'assistant', content: '', thinking: '', images: [], generatedImage: '',
-    sources: [], model: activeProvider().id === 'ollama' ? currentModel
-      : activeProvider().id === 'builtin' ? (builtinModelById(builtinStore.currentModel) || {}).label || builtinStore.currentModel
-      : providerConfig(activeProvider().id).model,
+    sources: [], model: runProv.id === 'builtin' ? runSel.label : runSel.model,
     fileContext: '', fileNames: [], stats: null, ts: Date.now(), toolActivity: [], artifactIds: []
   };
   chat.messages.push(assistantMsg);
@@ -1395,7 +1650,7 @@ async function runAssistant(chat) {
   // Optional free web search first.
   let searchContext = '';
   const lastUser = [...chat.messages].reverse().find((m) => m.role === 'user');
-  if (webOn && lastUser && lastUser.content) {
+  if (runWeb && lastUser && lastUser.content) {
     const note = document.createElement('div');
     note.className = 'msg-meta';
     note.textContent = 'Searching the web free…';
@@ -1417,13 +1672,12 @@ async function runAssistant(chat) {
     }
   }
 
-  const useAgent = agentMode && settings.agentModeAvailable;
+  const useAgent = runAgent;
   let tools = [];
   if (useAgent) {
-    if (activeProvider().id === 'builtin' && !builtinCaps(builtinStore.currentModel).includes('tools')) {
-      const m = builtinModelById(builtinStore.currentModel);
-      toast((m ? m.label : 'This built-in model') + ' does not support Agent tools — answering as normal chat. ' +
-        'Hermes 3 Llama 8B (built-in) supports tools, or use the Ollama AI for Agent mode.');
+    if (runCaps.tools === false) {
+      toast(runSel.label + ' does not support Agent tools — answering as normal chat. ' +
+        'Switch to a tools model (e.g. Qwen3-VL or Hermes 3 built-in) for Agent mode.', 'error');
     } else {
       tools = await collectToolDefinitions();
       if (!tools.length) toast('Agent mode is on, but every tool category is turned off in Settings > Agent — answering as normal chat.');
@@ -1438,15 +1692,18 @@ async function runAssistant(chat) {
 
   const activityBox = document.createElement('div');
   activityBox.className = 'tool-activity live';
-  msgEl.insertBefore(activityBox, typing);
+  if (msgEl.isConnected) msgEl.insertBefore(activityBox, typing);
   const renderActivity = () => {
-    activityBox.innerHTML = '';
+    const box = (streaming && streaming.activityBox && streaming.activityBox.isConnected)
+      ? streaming.activityBox : activityBox;
+    if (!box.isConnected) return;
+    box.innerHTML = '';
     for (const t of assistantMsg.toolActivity) {
       const chip = document.createElement('span');
       chip.className = 'tool-chip ' + t.status;
       chip.innerHTML = icon(t.status === 'error' || t.status === 'denied' ? 'close' : t.status === 'running' ? 'refresh' : 'check', 13) + '<span></span>';
       chip.querySelector('span').textContent = t.label + (t.detail ? ' — ' + t.detail : '');
-      activityBox.appendChild(chip);
+      box.appendChild(chip);
     }
     scrollMessages(false);
   };
@@ -1456,13 +1713,13 @@ async function runAssistant(chat) {
     const id = uid();
     const roundResult = await new Promise((resolve) => {
       streaming = {
-        id, chat, msg: assistantMsg, msgEl, typing, thinkingBox: null,
+        id, chat, msg: assistantMsg, msgEl, typing, thinkingBox: null, activityBox,
         textEl: msgEl.querySelector('.msg-text'),
         toolCalls: [], resolveRound: resolve
       };
-      const prov = activeProvider();
+      const prov = runProv;
       if (prov.id === 'builtin') {
-        const modelId = builtinStore.currentModel;
+        const modelId = builtinEngineId(runSel.model);
         const caps = builtinCaps(modelId);
         const systemMsgs = systemContextParts(chat, searchContext).map((content) => ({ role: 'system', content }));
         const history = chat.messages.filter((m) => m !== assistantMsg).map((m) => {
@@ -1476,7 +1733,7 @@ async function runAssistant(chat) {
           return { role: m.role, content };
         }).filter((m) => m.content && (typeof m.content !== 'string' || m.content.trim()));
         // Qwen3: /no_think turns deep thinking off for this reply.
-        if (caps.includes('thinking') && !thinkOn && /^Qwen3/.test(modelId)) {
+        if (caps.includes('thinking') && !runThink && /^Qwen3/.test(modelId)) {
           const last = [...history].reverse().find((m) => m.role === 'user' && typeof m.content === 'string');
           if (last) last.content += ' /no_think';
         }
@@ -1487,8 +1744,9 @@ async function runAssistant(chat) {
         let tokenEstimate = 0;
         window.BuiltinEngine.chat({
           modelId,
-          messages: [...systemMsgs, ...history, ...extraOpenAi],
-          temperature: settings.temperature,
+          messages: trimHistory([...systemMsgs, ...history, ...extraOpenAi], runParams ? runParams.historyLimit : 0),
+          temperature: runParams && runParams.builtin ? runParams.builtin.temperature : settings.temperature,
+          maxTokens: runParams && runParams.builtin ? runParams.builtin.maxTokens : undefined,
           tools: tools.length ? tools : undefined,
           cancelFlag,
           onChunk: ({ content }) => {
@@ -1517,29 +1775,31 @@ async function runAssistant(chat) {
           toolCalls: []
         }));
       } else if (prov.id !== 'ollama') {
-        const cfg = providerConfig(prov.id);
+        const cfg = { ...providerConfig(prov.id), model: runSel.model };
         const systemMsgs = systemContextParts(chat, searchContext).map((content) => ({ role: 'system', content }));
-        const history = chat.messages.filter((m) => m !== assistantMsg).map((m) => ({
+        const history = stripImagesIfNoVision(chat.messages.filter((m) => m !== assistantMsg).map((m) => ({
           role: m.role,
           content: m.role === 'user' && m.fileContext ? (m.content + '\n\n' + m.fileContext) : m.content,
           images: m.images || []
-        })).filter((m) => m.content || (m.images && m.images.length));
+        })), runCaps).filter((m) => m.content || (m.images && m.images.length));
         api.providerChat({
           id, baseUrl: cfg.baseUrl, apiKey: cfg.apiKey, model: cfg.model,
-          messages: [...systemMsgs, ...toOpenAiMessages([...history, ...extraOpenAi])],
+          messages: trimHistory([...systemMsgs, ...toOpenAiMessages([...history, ...extraOpenAi])], runParams ? runParams.historyLimit : 0),
           temperature: settings.temperature, providerName: prov.name,
+          extra: runParams ? runParams.providerExtra : {},
           tools: tools.length ? tools : undefined
         }).catch((e) => resolve({ type: 'error', error: String(e), toolCalls: [] }));
       } else {
-        const caps = capsFor(currentModel);
-        const think = caps.includes('thinking') ? thinkOn : null;
+        // Never send the think flag to a model that does not support it.
+        const think = runCaps.thinking === true ? runThink : null;
         api.chatStart({
           id,
           host: settings.ollamaHost,
-          model: currentModel,
-          messages: buildPayloadMessages(chat, searchContext, extraOllama),
+          model: runSel.model,
+          messages: trimHistory(stripImagesIfNoVision(buildPayloadMessages(chat, searchContext, extraOllama), runCaps), runParams ? runParams.historyLimit : 0),
           think,
-          options: { temperature: settings.temperature, num_ctx: settings.numCtx },
+          options: runParams && runParams.ollamaOptions ? runParams.ollamaOptions
+            : { temperature: settings.temperature, num_ctx: settings.numCtx },
           keepAlive: settings.keepAlive,
           tools: tools.length ? tools : undefined
         }).catch((e) => resolve({ type: 'error', error: String(e), toolCalls: [] }));
@@ -1598,7 +1858,8 @@ async function runAssistant(chat) {
         img.className = 'generated-img';
         img.src = imageDataUrl;
         img.alt = 'Screenshot the AI took';
-        msgEl.insertBefore(img, typing);
+        const liveBody = streaming && streaming.msgEl && streaming.msgEl.isConnected ? streaming.msgEl : msgEl;
+        if (liveBody.isConnected) liveBody.insertBefore(img, liveBody.querySelector('.msg-text'));
         extraOllama.push({
           role: 'user', content: 'Here is the screenshot image. Look at it and continue.',
           images: [imageDataUrl.replace(/^data:image\/[^;]+;base64,/, '')]
@@ -1623,25 +1884,40 @@ async function runAssistant(chat) {
   chat.updatedAt = Date.now();
   streaming = null;
   setStreamingUi(false);
-  saveChats(); renderChatList(); renderMessages(); renderAgentBar();
-  if (newArtifact) openArtifactPanel(chat, newArtifact);
+  saveChats(); renderChatList();
+  if (chat.id === activeChatId) { renderMessages(); renderAgentBar(); }
+  if (newArtifact && chat.id === activeChatId) openArtifactPanel(chat, newArtifact);
 }
 function applyStreamChunk(s, ev) {
   if (!s) return;
-  if (s.typing && s.typing.parentNode) s.typing.remove();
+  // Always update the message object; only touch DOM if it is still live
+  // (user may be looking at another tab while this reply streams).
+  const live = s.msgEl && s.msgEl.isConnected && s.chat && s.chat.id === activeChatId;
+  if (live && s.typing && s.typing.parentNode) s.typing.remove();
   if (ev.thinking) {
     s.msg.thinking += ev.thinking;
-    if (!s.thinkingBox) {
-      s.thinkingBox = thinkingEl('', true);
-      s.msgEl.insertBefore(s.thinkingBox, s.textEl);
+    if (live) {
+      if (!s.thinkingBox || !s.thinkingBox.isConnected) {
+        s.thinkingBox = thinkingEl('', true);
+        s.msgEl.insertBefore(s.thinkingBox, s.textEl);
+      }
+      s.thinkingBox.querySelector('.thinking-body').textContent = s.msg.thinking;
     }
-    s.thinkingBox.querySelector('.thinking-body').textContent = s.msg.thinking;
   }
   if (ev.content) {
     s.msg.content += ev.content;
-    s.textEl.innerHTML = renderMarkdown(s.msg.content);
+    if (live && s.textEl && s.textEl.isConnected) {
+      // Coalesce markdown renders to animation frames for smooth streaming.
+      if (!s.renderQueued) {
+        s.renderQueued = true;
+        requestAnimationFrame(() => {
+          s.renderQueued = false;
+          if (s.textEl && s.textEl.isConnected) s.textEl.innerHTML = renderMarkdown(s.msg.content);
+        });
+      }
+    }
   }
-  scrollMessages(false);
+  if (live) scrollMessages(false);
 }
 api.onChatEvent((ev) => {
   if (!streaming || ev.id !== streaming.id) return;
@@ -1701,7 +1977,8 @@ async function generateImageFlow(prompt) {
     assistantMsg.content = '**Image creation failed.** ' + (res.error || 'Unknown error.');
     toast(res.error || 'Image creation failed.', 'error');
   }
-  saveChats(); renderMessages();
+  saveChats();
+  if (chat.id === activeChatId) renderMessages(); else renderChatList();
 }
 
 // ---------- attachments ----------
@@ -1710,6 +1987,11 @@ async function addFiles(fileList) {
   for (const file of Array.from(fileList || [])) {
     if (attachments.length >= 8) { toast('Maximum 8 attachments per message.'); break; }
     if (file.type && file.type.startsWith('image/')) {
+      const sel = currentSelection();
+      if (sel.caps.vision === false) {
+        toast(sel.label + ' cannot see images — switch to a vision model (e.g. Qwen3-VL) to attach ' + file.name + '. Text files still work.', 'error');
+        continue;
+      }
       if (file.size > 12 * 1024 * 1024) { toast(file.name + ' is too big (max 12 MB per image).', 'error'); continue; }
       const dataUrl = await readAsDataUrl(file);
       attachments.push({ kind: 'image', name: file.name || 'image', dataUrl });
@@ -1923,16 +2205,27 @@ function renderSettings() {
   const themeField = document.createElement('div');
   themeField.className = 'field';
   themeField.innerHTML = '<label>Theme</label>';
-  themeField.appendChild(segRow(
-    [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' }],
-    settings.theme, (v) => update({ theme: v })));
+  const themeChoices = document.createElement('div');
+  themeChoices.className = 'theme-choices';
+  for (const choice of THEME_CHOICES) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'theme-choice theme-choice-' + choice.value + (settings.theme === choice.value ? ' selected' : '');
+    b.dataset.themeChoice = choice.value;
+    b.innerHTML = icon(choice.icon, 20) + '<span><b></b><small></small></span>';
+    b.querySelector('b').textContent = choice.label;
+    b.querySelector('small').textContent = choice.sub;
+    b.onclick = () => { setTheme(choice.value); renderSettings(); };
+    themeChoices.appendChild(b);
+  }
+  themeField.appendChild(themeChoices);
   appearance.appendChild(themeField);
   const accentField = document.createElement('div');
   accentField.className = 'field';
   accentField.innerHTML = '<label>Accent colour</label>';
   const accentRow = document.createElement('div');
   accentRow.className = 'accent-row';
-  const accentColors = { violet: '#7c5cff', blue: '#3b82f6', teal: '#14b8a6', green: '#22c55e', amber: '#f59e0b', rose: '#f43f5e' };
+  const accentColors = ACCENT_COLORS;
   for (const [name, color] of Object.entries(accentColors)) {
     const dot = document.createElement('button');
     dot.className = 'accent-dot' + (settings.accent === name ? ' selected' : '');
@@ -2033,8 +2326,8 @@ function renderSettings() {
         model: modelInput.value.trim(),
         apiKey: keyInput ? keyInput.value.trim() : ''
       });
-      baseInput.onchange = () => { persist(); if (isActive) renderModelPicker(); };
-      modelInput.onchange = () => { persist(); if (isActive) renderModelPicker(); };
+      baseInput.onchange = () => { persist(); if (isActive) onSelectionChanged(true); };
+      modelInput.onchange = () => { persist(); if (isActive) onSelectionChanged(true); };
       if (keyInput) keyInput.onchange = persist;
       const showBtn = box.querySelector('[data-show]');
       if (showBtn) showBtn.onclick = () => {
@@ -2138,7 +2431,8 @@ function renderSettings() {
       confirmText: 'Delete all chats', danger: true,
       onConfirm: () => {
         chats = [];
-        activeChatId = null;
+        composerState.clear();
+        switchActiveChat(null);
         tabStore = validateTabStore(null);
         saveTabStore();
         saveChats(); renderChatList(); renderMessages(); renderActiveSkills();
@@ -2318,20 +2612,56 @@ function autoGrow() {
   input.style.height = Math.min(input.scrollHeight, 180) + 'px';
 }
 function renderToggles() {
+  const gates = currentGates();
+  const sel = currentSelection();
   const think = $('#think-toggle');
-  think.classList.toggle('on', thinkOn);
+  think.classList.toggle('on', thinkOn && gates.thinking.enabled);
+  think.classList.toggle('unsupported', !gates.thinking.enabled);
+  think.setAttribute('aria-disabled', String(!gates.thinking.enabled));
+  think.setAttribute('aria-pressed', String(thinkOn && gates.thinking.enabled));
+  think.title = gates.thinking.enabled
+    ? 'Deep thinking: ' + sel.label + ' reasons step by step before answering' + (gates.thinking.unknown ? ' (support unknown — will try)' : '')
+    : gates.thinking.reason;
   think.innerHTML = icon('brain', 16) + '<span>Deep thinking</span>';
   const web = $('#web-toggle');
   web.classList.toggle('on', webOn);
+  web.setAttribute('aria-pressed', String(webOn));
+  web.title = gates.webSearch.reason;
   web.innerHTML = icon('globe', 16) + '<span>Web search</span>';
   const img = $('#image-toggle');
   img.classList.toggle('on', imageMode);
+  img.setAttribute('aria-pressed', String(imageMode));
+  img.title = gates.createImage.reason;
   img.innerHTML = icon('image', 16) + '<span>Create image</span>';
-  $('#screenshot-btn').style.display = settings.agentScreenshots ? '' : 'none';
+  const shot = $('#screenshot-btn');
+  shot.style.display = settings.agentScreenshots ? '' : 'none';
+  shot.classList.toggle('unsupported', !gates.vision.enabled);
+  shot.setAttribute('aria-disabled', String(!gates.vision.enabled));
+  shot.title = gates.vision.enabled
+    ? 'Screenshot your screen and attach it for the AI to see'
+    : gates.vision.reason;
+  const attach = $('#attach-btn');
+  attach.title = gates.vision.enabled
+    ? 'Attach an image or a text file'
+    : 'Attach a text file (' + sel.label + ' cannot see images — switch model for images)';
+  const effortBtn = $('#effort-btn');
+  if (effortBtn) {
+    const support = effortSupport(sel.caps, sel.provider.id, sel.model, sel.label);
+    const lvl = currentEffort();
+    effortBtn.classList.toggle('unsupported', !support.enabled);
+    effortBtn.classList.toggle('on', support.enabled && lvl !== 'fast');
+    effortBtn.setAttribute('aria-disabled', String(!support.enabled));
+    effortBtn.dataset.effort = lvl;
+    effortBtn.title = support.enabled
+      ? 'Effort: ' + EFFORT_LABELS[lvl] + ' — tap to change (Fast = quick answers, Deep = thinks hardest)'
+      : support.reason;
+    effortBtn.innerHTML = icon('gauge', 16) + '<span>Effort: ' + EFFORT_LABELS[lvl] + '</span>';
+  }
   $('#prompts-btn').style.display = settings.savedPromptsEnabled ? '' : 'none';
   $('#composer-input').placeholder = imageMode
     ? 'Describe the image to create… (free online service, internet needed)'
     : 'Message your free AI…  (Enter to send, Shift+Enter for a new line)';
+  renderModeSwitch();
 }
 function wireUi() {
   $('#new-chat-btn').innerHTML = icon('plus', 18) + '<span>New chat</span>';
@@ -2364,14 +2694,17 @@ function wireUi() {
   };
   $('#model-picker').onchange = (e) => {
     if (activeProvider().id === 'builtin') {
-      if (e.target.value) { builtinStore.currentModel = e.target.value; saveBuiltinStore(); renderModelPicker(); }
+      if (e.target.value) {
+        builtinStore.currentModel = e.target.value; saveBuiltinStore();
+        onSelectionChanged(true);
+      }
       return;
     }
     if (activeProvider().id !== 'ollama') return;
     currentModel = e.target.value;
     localStorage.setItem(LS_MODEL, currentModel);
+    onSelectionChanged(true);
     refreshCaps(currentModel);
-    renderModelPicker();
   };
   $('#mode-chat').onclick = () => setAgentMode(false, true);
   $('#mode-agent').onclick = () => setAgentMode(true, true);
@@ -2398,11 +2731,27 @@ function wireUi() {
     window.BuiltinEngine.interrupt();
     if (streaming && !streaming.id.startsWith('image-')) api.chatStop(streaming.id);
   };
-  $('#think-toggle').onclick = () => { thinkOn = !thinkOn; renderToggles(); };
+  $('#think-toggle').onclick = () => {
+    const gate = currentGates().thinking;
+    if (!gate.enabled) { toast(gate.reason, 'error'); return; }
+    thinkOn = !thinkOn;
+    if (!thinkOn && currentEffort() !== 'fast') setEffort('fast');
+    else if (thinkOn && currentEffort() === 'fast') setEffort('balanced');
+    else renderToggles();
+  };
+  $('#effort-btn').onclick = () => {
+    const sel = currentSelection();
+    const support = effortSupport(sel.caps, sel.provider.id, sel.model, sel.label);
+    if (!support.enabled) { toast(support.reason, 'error'); return; }
+    const next = EFFORT_LEVELS[(EFFORT_LEVELS.indexOf(currentEffort()) + 1) % EFFORT_LEVELS.length];
+    setEffort(next);
+    toast('Effort: ' + EFFORT_LABELS[next] + (next === 'fast' ? ' — quick answers, thinking off.' : next === 'deep' ? ' — thinks hardest, longer answers.' : ' — balanced speed and depth.'));
+  };
+  $('#theme-btn').onclick = openThemePicker;
   $('#web-toggle').onclick = () => { webOn = !webOn; renderToggles(); };
   $('#image-toggle').onclick = () => { imageMode = !imageMode; renderToggles(); $('#composer-input').focus(); };
   const input = $('#composer-input');
-  input.addEventListener('input', autoGrow);
+  input.addEventListener('input', () => { autoGrow(); saveComposerState(); });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
   });
@@ -2575,7 +2924,7 @@ function renderProjects() {
 function newChatInProject(projectId) {
   const chat = { id: uid(), projectId, artifacts: [], title: 'New chat', pinned: false, skillIds: [], createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
   chats.unshift(chat);
-  activeChatId = chat.id;
+  switchActiveChat(chat.id);
   activeProjectId = projectId;
   tabStore = openTabOp(tabStore, chat.id, uid);
   saveTabStore();
@@ -3009,11 +3358,15 @@ function setAgentMode(on, announce) {
     toast('Agent mode is turned off in Settings > Agent.');
     on = false;
   }
+  if (on && !currentGates().tools.enabled) {
+    toast(currentGates().tools.reason, 'error');
+    on = false;
+  }
   agentMode = !!on;
   updateSettings({ agentEnabled: agentMode });
   renderModeSwitch();
   renderAgentBar();
-  renderMessages();
+  if (!streaming) renderMessages();
   if (announce) {
     toast(agentMode
       ? 'Agent mode on — the AI can use tools. Writes, commands and opening things ask you first.'
@@ -3025,7 +3378,14 @@ function renderModeSwitch() {
   if (!sw) return;
   sw.style.display = settings.agentModeAvailable ? '' : 'none';
   $('#mode-chat').classList.toggle('selected', !agentMode);
-  $('#mode-agent').classList.toggle('selected', agentMode);
+  const agentBtn = $('#mode-agent');
+  agentBtn.classList.toggle('selected', agentMode);
+  const gate = currentGates().tools;
+  agentBtn.classList.toggle('unsupported', !gate.enabled);
+  agentBtn.setAttribute('aria-disabled', String(!gate.enabled));
+  agentBtn.title = gate.enabled
+    ? 'Agent mode: the AI can use tools (files, code, browser, connectors) — always asking before changes'
+    : gate.reason;
 }
 function renderAgentBar() {
   const bar = $('#agent-bar');
@@ -3059,6 +3419,8 @@ function renderAgentBar() {
 // ---------- screenshot button ----------
 async function screenshotToComposer() {
   if (!settings.agentScreenshots) { toast('Screenshots are turned off in Settings > Agent.'); return; }
+  const gates = currentGates();
+  if (!gates.vision.enabled) { toast(gates.vision.reason, 'error'); return; }
   if (settings.screenshotConfirm && !screenshotSessionOk) {
     const ok = await confirmAction({
       title: 'Take a screenshot?',
@@ -4619,7 +4981,9 @@ window.__mindloom = {
     ollama: ollama.state, models: installedNames(), currentModel, chats: chats.length, settings,
     agentMode, memories: memories.length, projects: projects.length,
     mcpServers: mcpServers.map((s) => s.name), browserOpen: browserPanelOpen,
-    artifactOpen: !!artifactPanel, tabs: tabStore.tabs.length, activeChatId
+    artifactOpen: !!artifactPanel, tabs: tabStore.tabs.length, activeChatId,
+    caps: currentCaps(), gates: currentGates(), selection: { provider: currentSelection().provider.id, model: currentSelection().model },
+    draft: $('#composer-input').value, attachments: attachments.length, streaming: !!streaming, effort: currentEffort()
   }),
   send: (text) => { $('#composer-input').value = text; return sendMessage(); },
   showView,
