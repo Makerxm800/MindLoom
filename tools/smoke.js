@@ -9,7 +9,14 @@ const { spawn } = require('child_process');
 
 const ROOT = path.join(__dirname, '..');
 const shotsDir = process.argv[2] ? path.resolve(process.argv[2]) : '';
-const received = { chatBodies: [], pullBodies: [], providerBodies: [], providerAuth: [] };
+const received = { chatBodies: [], pullBodies: [], providerBodies: [], providerAuth: [], deleteBodies: [] };
+// Stateful local models: includes a NON-catalog model the user pulled themselves.
+let mockModels = [
+  { name: 'qwen3-vl:4b', size: 3300000000, modified_at: new Date().toISOString(), details: { parameter_size: '4B', quantization_level: 'Q4_K_M' } },
+  { name: 'qwen2.5-coder:7b', size: 4700000000, modified_at: new Date().toISOString(), details: { parameter_size: '7B', quantization_level: 'Q4_K_M' } },
+  { name: 'phi4:14b', size: 9100000000, modified_at: new Date().toISOString(), details: { parameter_size: '14B', quantization_level: 'Q4_K_M' } },
+  { name: 'my-custom-model:7b', size: 4200000000, modified_at: new Date().toISOString(), details: { parameter_size: '7B', quantization_level: 'Q4_K_M' } }
+];
 
 function ndjson(res, objects, delayMs) {
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
@@ -37,11 +44,15 @@ const server = http.createServer(async (req, res) => {
   }
   if (url === '/api/tags') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ models: [
-      { name: 'qwen3-vl:4b', size: 3300000000, modified_at: new Date().toISOString(), details: { parameter_size: '4B', quantization_level: 'Q4_K_M' } },
-      { name: 'qwen2.5-coder:7b', size: 4700000000, modified_at: new Date().toISOString(), details: { parameter_size: '7B', quantization_level: 'Q4_K_M' } },
-      { name: 'phi4:14b', size: 9100000000, modified_at: new Date().toISOString(), details: { parameter_size: '14B', quantization_level: 'Q4_K_M' } }
-    ] }));
+    return res.end(JSON.stringify({ models: mockModels }));
+  }
+  if (url === '/api/delete' && req.method === 'DELETE') {
+    const body = await readBody(req);
+    received.deleteBodies.push(body);
+    const before = mockModels.length;
+    mockModels = mockModels.filter((m) => m.name !== body.model);
+    res.writeHead(mockModels.length < before ? 200 : 404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({}));
   }
   if (url === '/api/show') {
     const body = await readBody(req);
@@ -268,7 +279,9 @@ server.listen(0, '127.0.0.1', () => {
     const provEffort = received.providerBodies.find((b) => b.model === 'claude-sonnet-4-5');
     console.log('MOCK_CHECK effort provider reasoning_effort=high: ' + (provEffort && provEffort.reasoning_effort === 'high' ? 'OK' : 'FAIL ' + JSON.stringify(provEffort && provEffort.reasoning_effort)));
     ok = ok && !!provEffort && provEffort.reasoning_effort === 'high';
-    const warmOk = received.chatBodies.length > 0;
+    const delOk = received.deleteBodies.some((b) => b.model === 'my-custom-model:7b') && !mockModels.some((m) => m.name === 'my-custom-model:7b');
+    console.log('MOCK_CHECK ollama DELETE /api/delete for non-catalog model: ' + (delOk ? 'OK' : 'FAIL ' + JSON.stringify(received.deleteBodies)));
+    ok = ok && delOk;
     console.log(ok ? 'SMOKE_ALL_OK' : 'SMOKE_ALL_FAIL');
     process.exit(ok ? 0 : 1);
   });
