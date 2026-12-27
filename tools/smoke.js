@@ -39,12 +39,19 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({ models: [
       { name: 'qwen3-vl:4b', size: 3300000000, modified_at: new Date().toISOString(), details: { parameter_size: '4B', quantization_level: 'Q4_K_M' } },
-      { name: 'qwen2.5-coder:7b', size: 4700000000, modified_at: new Date().toISOString(), details: { parameter_size: '7B', quantization_level: 'Q4_K_M' } }
+      { name: 'qwen2.5-coder:7b', size: 4700000000, modified_at: new Date().toISOString(), details: { parameter_size: '7B', quantization_level: 'Q4_K_M' } },
+      { name: 'phi4:14b', size: 9100000000, modified_at: new Date().toISOString(), details: { parameter_size: '14B', quantization_level: 'Q4_K_M' } }
     ] }));
   }
   if (url === '/api/show') {
+    const body = await readBody(req);
+    const byModel = {
+      'qwen3-vl:4b': ['completion', 'vision', 'thinking', 'tools'],
+      'qwen2.5-coder:7b': ['completion', 'tools'],
+      'phi4:14b': ['completion']
+    };
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({ capabilities: ['completion', 'vision', 'thinking', 'tools'] }));
+    return res.end(JSON.stringify({ capabilities: byModel[body.model] || ['completion'] }));
   }
   if (url === '/api/pull') {
     const body = await readBody(req);
@@ -132,6 +139,12 @@ const server = http.createServer(async (req, res) => {
         '| Colour | Scattered by air |\n|---|---|\n| Blue | A lot |\n| Red | Very little |\n\n' +
         'At sunset the light travels through more air, the blue gets scattered away, and you see the reds and oranges that are left.';
     }
+    if (userText.includes('SLOW_STREAM')) {
+      const slow = [];
+      for (let i = 0; i < 14; i++) slow.push({ model: body.model, message: { role: 'assistant', thinking: '', content: 'slow-' + i + ' ' }, done: false });
+      slow.push({ model: body.model, message: { role: 'assistant', content: 'SLOW_DONE' }, done: true, eval_count: 20, eval_duration: 100000000 });
+      return ndjson(res, slow, 350);
+    }
     const chunks = [];
     for (const piece of thinking.match(/.{1,40}/g) || []) {
       chunks.push({ model: body.model, message: { role: 'assistant', thinking: piece, content: '' }, done: false });
@@ -185,7 +198,7 @@ server.listen(0, '127.0.0.1', () => {
     gitOk = true;
   } catch { gitOk = false; }
   console.log('Smoke project dir: ' + projectDir + ' git=' + gitOk);
-  const electronBin = require('electron');
+  const electronBin = process.env.MINDLOOM_SMOKE_BIN || require('electron');
   const env = {
     ...process.env,
     MINDLOOM_SMOKE: '1',
@@ -201,7 +214,8 @@ server.listen(0, '127.0.0.1', () => {
   };
   const useXvfb = !process.env.DISPLAY;
   const cmd = useXvfb ? 'xvfb-run' : electronBin;
-  const args = useXvfb ? ['-a', '-s', '-screen 0 1600x1000x24', electronBin, ROOT, '--no-sandbox'] : [ROOT, '--no-sandbox'];
+  const appArgs = process.env.MINDLOOM_SMOKE_BIN ? ['--no-sandbox'] : [ROOT, '--no-sandbox'];
+  const args = useXvfb ? ['-a', '-s', '-screen 0 1600x1000x24', electronBin, ...appArgs] : appArgs;
   console.log('Mock Ollama on port ' + port + (useXvfb ? ' (xvfb)' : ''));
   const child = spawn(cmd, args, { env, stdio: 'inherit' });
   const killer = setTimeout(() => { console.error('Smoke timed out'); child.kill('SIGKILL'); }, 180000);
@@ -244,6 +258,17 @@ server.listen(0, '127.0.0.1', () => {
     const savedArtifact = fs.readdirSync(saveDir);
     console.log('MOCK_CHECK artifact saved to file: ' + (savedArtifact.length ? 'OK ' + savedArtifact.join(',') : 'FAIL'));
     ok = ok && savedArtifact.length > 0;
+    const coderBody = received.chatBodies.find((b) => b.model === 'qwen2.5-coder:7b');
+    console.log('MOCK_CHECK no think flag to non-thinking model: ' + (coderBody && coderBody.think === undefined ? 'OK' : 'FAIL ' + JSON.stringify(coderBody && coderBody.think)));
+    ok = ok && !!coderBody && coderBody.think === undefined;
+    const deepBody = received.chatBodies.find((b) => (b.messages || []).some((m) => /EFFORT_DEEP_TEST/.test(m.content || '')));
+    const deepOk = !!deepBody && deepBody.think === true && deepBody.options && deepBody.options.num_predict === 4096;
+    console.log('MOCK_CHECK effort deep params (think+num_predict=4096): ' + (deepOk ? 'OK' : 'FAIL ' + JSON.stringify(deepBody && {think:deepBody.think,options:deepBody.options})));
+    ok = ok && deepOk;
+    const provEffort = received.providerBodies.find((b) => b.model === 'claude-sonnet-4-5');
+    console.log('MOCK_CHECK effort provider reasoning_effort=high: ' + (provEffort && provEffort.reasoning_effort === 'high' ? 'OK' : 'FAIL ' + JSON.stringify(provEffort && provEffort.reasoning_effort)));
+    ok = ok && !!provEffort && provEffort.reasoning_effort === 'high';
+    const warmOk = received.chatBodies.length > 0;
     console.log(ok ? 'SMOKE_ALL_OK' : 'SMOKE_ALL_FAIL');
     process.exit(ok ? 0 : 1);
   });
