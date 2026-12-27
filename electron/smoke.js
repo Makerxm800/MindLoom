@@ -169,6 +169,7 @@ async function docsRun(win) {
   await sleep(700);
   await js("document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await shot('models.png');
+  await shot('downloaded-models.png');
   await js("window.__mindloom.showView('chat'); document.querySelector('#toast-root').innerHTML=''; 'ok'");
   await sleep(400);
   await js("window.__mindloom.openSettingsSection('assistant'); 'ok'");
@@ -845,6 +846,58 @@ async function run(win) {
   await js("document.querySelector('.theme-picker [data-cancel]').click(); 'ok'");
   await sleep(400);
   await shot('19-dark-compact-chat.png');
+
+  // Downloaded on this PC: every local model listed + deletable (incl.
+  // non-catalog Ollama model and built-in), default/active reassigned.
+  await js("window.__mindloom.showView('models'); document.querySelector('#view-models .page-body').scrollTop = 0; 'ok'");
+  await waitFor('downloaded section lists all local models', "document.querySelectorAll('#downloaded-models [data-downloaded-model]').length >= 5", 20000);
+  const dlState = await js(`(() => ({
+    cards: document.querySelectorAll('#downloaded-models [data-downloaded-model]').length,
+    deleteBtns: document.querySelectorAll('#downloaded-models [data-delete]').length,
+    text: document.querySelector('#downloaded-models').textContent,
+    catalogDelete: [...document.querySelectorAll('#catalog-models button')].some(b => b.textContent.includes('Delete'))
+  }))()`);
+  check('downloaded: all Ollama (incl. non-catalog) + built-in listed with Delete buttons',
+    dlState.cards >= 5 && dlState.deleteBtns >= 5 && /my-custom-model:7b/.test(dlState.text) && /Downloaded|on this computer/.test(dlState.text) && dlState.catalogDelete,
+    dlState.cards + ' cards, ' + dlState.deleteBtns + ' delete buttons');
+  await shot('20-downloaded-models.png');
+  // Make the non-catalog model default + in use, then delete it.
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]');
+    card.querySelector('[data-default]').click();
+  })()`);
+  await sleep(500);
+  const customDefault = await js("window.__mindloom.state().currentModel + '|' + window.__mindloom.state().settings.defaultModel");
+  check('downloaded: non-catalog model can be default/in use', customDefault === 'my-custom-model:7b|my-custom-model:7b', customDefault);
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]');
+    card.querySelector('[data-delete]').click();
+  })()`);
+  await waitFor('delete confirm modal', "!!document.querySelector('.modal [data-ok]')");
+  const modalText = await js("document.querySelector('.modal').textContent");
+  check('downloaded: delete confirm names model + size freed + switch note',
+    /my-custom-model:7b/.test(modalText) && /frees/.test(modalText) && /switch to qwen3-vl:4b/.test(modalText), modalText.slice(0, 160));
+  await js("document.querySelector('.modal [data-ok]').click(); 'ok'");
+  await waitFor('custom model deleted + reassigned', "!window.__mindloom.state().models.includes('my-custom-model:7b') && window.__mindloom.state().currentModel === 'qwen3-vl:4b'", 20000);
+  const afterDelete = await js(`(() => ({
+    models: window.__mindloom.state().models,
+    current: window.__mindloom.state().currentModel,
+    def: window.__mindloom.state().settings.defaultModel,
+    cardGone: !document.querySelector('[data-downloaded-model="ollama:my-custom-model:7b"]')
+  }))()`);
+  check('downloaded: Ollama delete refreshes list, default/active reassigned',
+    afterDelete.cardGone && afterDelete.current === 'qwen3-vl:4b' && afterDelete.def === 'qwen3-vl:4b' && !afterDelete.models.includes('my-custom-model:7b'),
+    JSON.stringify(afterDelete));
+  // Built-in delete from the same section (f16+f32 cache).
+  await js(`(() => {
+    const card = document.querySelector('[data-downloaded-model="builtin:Qwen3-4B-q4f16_1-MLC"]');
+    card.querySelector('[data-delete]').click();
+  })()`);
+  await waitFor('builtin delete confirm', "!!document.querySelector('.modal [data-ok]')");
+  await js("document.querySelector('.modal [data-ok]').click(); 'ok'");
+  await waitFor('builtin model deleted', "window.__mindloom.builtin().store.downloaded.length === 0 && !document.querySelector('[data-downloaded-model=\"builtin:Qwen3-4B-q4f16_1-MLC\"]')", 20000);
+  check('downloaded: built-in model deleted from Downloaded section', true);
+  await js("window.__mindloom.showView('chat'); 'ok'");
 
   // Tabs/groups/pins persist across reload
   const tabsSnapshot = await js("JSON.stringify({tabs: window.__mindloom.tabs().tabs.length, groups: window.__mindloom.tabs().groups.length, pinned: window.__mindloom.tabs().tabs.filter(t => t.pinned).length})");
